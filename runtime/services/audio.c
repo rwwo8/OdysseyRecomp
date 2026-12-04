@@ -791,6 +791,24 @@ static void render_frame(Renderer *r, float *stereo) {
     }
 }
 
+// The least sound kept queued ahead of the device, in samples at `rate`. Linux 60 ms: through PulseAudio / PipeWire a
+// player's effects and voices crackled with ~20 ms queued, even on PulseAudio (GitHub #15) - the feeding thread is late
+// by more than that now and then on a desktop. Windows keeps 20 ms. ODYSSEY_AUDIO_QUEUE_MS sets it.
+static int audio_min_queue(uint32_t rate) {
+    static int ms = -1;
+    if (ms < 0) {
+        const char *e = getenv("ODYSSEY_AUDIO_QUEUE_MS");
+#ifdef __linux__
+        ms = e ? atoi(e) : 60;
+#else
+        ms = e ? atoi(e) : 20;
+#endif
+        if (ms < 0) ms = 0;
+        if (ms > 500) ms = 500;
+    }
+    return (int)((uint64_t)ms * (rate ? rate : 48000) / 1000);
+}
+
 // Output gain: menu volume times ODYSSEY_AUDIO_GAIN (applied live).
 static void apply_gain(SDL_AudioStream *st) {
     static double env = -1;
@@ -824,6 +842,8 @@ static void *renderer_tick(void *arg) {
             LOG("[audren] device %d Hz, %d frames/period; queue target %d samples\n", dev.freq, dev_frames,
                 target / (2 * (int)sizeof(float)));
         }
+        int m = audio_min_queue(r->sample_rate) * 2 * (int)sizeof(float);  // (also when the device's format is unknown)
+        if (m > target) target = m;
     }
     while (!r->quit) {
         if (r->stream) {
@@ -1306,6 +1326,8 @@ static void *audout_thread(void *arg) {
         if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(a->stream), &dev, &dev_frames) || dev_frames <= 0)
             dev_frames = 1024;
         target = 2 * dev_frames * 2 * (int)ch;  // bytes of s16 at the source rate (close enough at 48 kHz)
+        int m = audio_min_queue(a->rate) * 2 * (int)ch;
+        if (m > target) target = m;
     }
     while (!a->quit) {
         pthread_mutex_lock(&a->lock);

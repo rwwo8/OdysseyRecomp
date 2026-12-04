@@ -26,6 +26,7 @@ extern "C" bool vk_imgui_backend_init(void);  // runtime/nvn/vulkan/imgui_glue.c
 #endif
 extern "C" void vk_vsync_changed(void);  // runtime/nvn/vulkan/device.c (the VSync setting)
 extern "C" void rt_set_fullscreen(SDL_Window *w, bool on);  // runtime/nvn/vulkan/device.c, metal.m
+extern "C" bool input_steam_hides(SDL_JoystickID id);  // runtime/hle/input.c (Steam Input's hidden controllers)
 
 extern "C" {
 #include "../hle.h"
@@ -166,6 +167,9 @@ extern "C" bool menu_input_captured(void) { return capturing(); }
 
 bool menu_handle_event(const SDL_Event *e) {
     static bool back_down, start_down;
+    // (a controller Steam Input hides is read for its gyro only: Steam's own pad has its buttons)
+    if ((e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e->type == SDL_EVENT_GAMEPAD_BUTTON_UP) && input_steam_hides(e->gbutton.which)) return false;
+    if (e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION && input_steam_hides(e->gaxis.which)) return false;
     if ((g_open.load() || g_launcher.load()) && bind_capture_event(e)) return true;  // Controls tab waiting for a new binding: it takes the press
     if (e->type == SDL_EVENT_KEY_DOWN) g_last_pad = false;
     if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) g_last_pad = true;

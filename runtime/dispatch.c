@@ -344,6 +344,7 @@ bool rt_fault_watch(uint64_t fa, uint64_t pc) {
 // preparation's process too): the driver and its version noted in cache/driver.crash, and from the next start this
 // driver gets whole pipelines only, no libraries or binaries (runtime/nvn/vulkan/device.c), the path every game uses.
 char g_vk_driver_tag[64];  // (device.c: "vendor driverVersion" of the GPU in use)
+bool (*rt_build_keys_hook)(uint64_t k[2]);  // (exec.c: the shader this thread is building, if any)
 static void note_driver_crash(const char *mod) {
     char low[96];
     size_t n = 0;
@@ -355,6 +356,16 @@ static void note_driver_crash(const char *mod) {
     FILE *f = fopen("cache/driver.crash", "w");
     if (f) { fprintf(f, "%s %s\n", g_vk_driver_tag, mod); fclose(f); }
     fprintf(stderr, "[vk] the crash is in the graphics driver (%s): whole pipelines only from the next start (cache/driver.crash)\n", mod);
+    // (0.3.0) ... and when this thread was building a shader's pipeline, that shader is left out from the next start
+    // on this driver (exec.c bad_shader): a driver whose compiler crashes on one shader (an Intel HD 520 at the Bowser
+    // cutscene, every time, GitHub #34) lost one object instead of the game
+    uint64_t k[2];
+    if (rt_build_keys_hook && rt_build_keys_hook(k) && (f = fopen("cache/bad_shaders.txt", "a"))) {
+        fprintf(f, "%016llx %016llx %s\n", (unsigned long long)k[0], (unsigned long long)k[1], g_vk_driver_tag);
+        fclose(f);
+        fprintf(stderr, "[vk] it was building shader %016llx/%016llx: left out from the next start (cache/bad_shaders.txt)\n",
+                (unsigned long long)k[0], (unsigned long long)k[1]);
+    }
 }
 
 void rt_fault_report(const char *what, uint64_t fa, uint64_t pc, uint64_t lr) {

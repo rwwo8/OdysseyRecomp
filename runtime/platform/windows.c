@@ -245,6 +245,51 @@ uint64_t plat_private_bytes(void) {
     return K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&m, sizeof m) ? m.PrivateUsage : 0;
 }
 
+// (ODYSSEY_MEMMAP=1) the biggest committed private allocations of the process, by allocation base, with the module
+// that owns the address that allocated them unknown: their sizes and protections tell drivers, heaps and ours apart
+void plat_dump_private(void) {
+    typedef struct { uint64_t base, bytes; DWORD prot, type; } Big;
+    static Big big[4096];
+    int nb = 0;
+    uint64_t total = 0;
+    for (uint64_t a = 0x10000; a < 0x7FFFFFFF0000ull;) {
+        MEMORY_BASIC_INFORMATION mi;
+        if (!VirtualQuery((void *)(uintptr_t)a, &mi, sizeof mi) || !mi.RegionSize) break;
+        if (mi.State == MEM_COMMIT && mi.Type == MEM_PRIVATE) {
+            uint64_t b = (uint64_t)(uintptr_t)mi.AllocationBase;
+            total += mi.RegionSize;
+            int i = 0;
+            while (i < nb && big[i].base != b) i++;
+            if (i == nb && nb < 4096) big[nb++] = (Big){b, 0, mi.Protect, mi.Type};
+            if (i < nb) big[i].bytes += mi.RegionSize;
+        }
+        a = (uint64_t)(uintptr_t)mi.BaseAddress + mi.RegionSize;
+    }
+    for (int i = 0; i < nb; i++)
+        for (int j = i + 1; j < nb; j++)
+            if (big[j].bytes > big[i].bytes) { Big t = big[i]; big[i] = big[j]; big[j] = t; }
+    uint64_t by_size[4] = {0};  // (<1 MB, <64 MB, <512 MB, more)
+    for (int i = 0; i < nb; i++) by_size[big[i].bytes < (1u << 20) ? 0 : big[i].bytes < (64u << 20) ? 1 : big[i].bytes < (512u << 20) ? 2 : 3] += big[i].bytes;
+    fprintf(stderr, "[mem] private committed %llu MB in %d allocations (<1MB %llu, <64MB %llu, <512MB %llu, more %llu MB); "
+            "guest %llu..%llu\n", (unsigned long long)(total >> 20), nb, (unsigned long long)(by_size[0] >> 20),
+            (unsigned long long)(by_size[1] >> 20), (unsigned long long)(by_size[2] >> 20), (unsigned long long)(by_size[3] >> 20),
+            (unsigned long long)g_lo, (unsigned long long)g_hi);
+    for (int i = 0; i < nb && i < 24; i++)
+        fprintf(stderr, "[mem]   %llx: %llu MB (protect %#lx)\n", (unsigned long long)big[i].base,
+                (unsigned long long)(big[i].bytes >> 20), big[i].prot);
+}
+
+uint64_t plat_guest_committed(void) {
+    uint64_t sum = 0;
+    for (uint64_t a = g_lo; a < g_hi;) {
+        MEMORY_BASIC_INFORMATION mi;
+        if (!VirtualQuery((void *)(uintptr_t)a, &mi, sizeof mi) || !mi.RegionSize) break;
+        if (mi.State == MEM_COMMIT) sum += mi.RegionSize;
+        a = (uint64_t)(uintptr_t)mi.BaseAddress + mi.RegionSize;
+    }
+    return sum;
+}
+
 uint64_t plat_heap_bytes(void) {  // (committed in the process's heaps: malloc, and drivers' own heaps)
     HANDLE h[64];
     DWORD n = GetProcessHeaps(64, h);
@@ -346,9 +391,64 @@ void plat_fatal_notice(void) {
     MessageBoxA(NULL, text, "Odyssey Recomp", MB_ICONERROR | MB_OK);
 }
 
+// The game code (odyssey_game.dll, built on the player's PC) imports the runtime from "OdysseyRecomp.exe" by name. Started
+// as a file of another name, Windows loads OdysseyRecomp.exe a second time as that import and refuses it: "can't load
+// extracted/odyssey_game.dll (error 193)" at Play, every time, whatever was rebuilt (GitHub #33: the program had been
+// started as "odysseyrecomp.exe" plus a stray character). Then the program restarts as OdysseyRecomp.exe next to it
+// (copied there first when there is none), or says what to rename.
+static void own_name_fatal(const char *self8, const char *what) {
+    fprintf(stderr, "FATAL: This program must be named OdysseyRecomp.exe (it was started as %s): %s.\n", self8, what);
+    fflush(stderr);
+    plat_fatal_notice();
+    ExitProcess(1);
+}
+static void own_name(void) {
+    static wchar_t self[32768], want[32768];
+    DWORD n = GetModuleFileNameW(NULL, self, 32768);
+    if (!n || n >= 32768) return;
+    wchar_t *base = wcsrchr(self, L'\\');
+    base = base ? base + 1 : self;
+    if (!_wcsicmp(base, L"OdysseyRecomp.exe") || getenv("ODYSSEY_ANY_EXE_NAME")) return;
+    size_t dir = (size_t)(base - self);
+    memcpy(want, self, dir * sizeof *self);
+    wcscpy(want + dir, L"OdysseyRecomp.exe");
+    char self8[1024] = "", want8[1024] = "";
+    WideCharToMultiByte(CP_UTF8, 0, self, -1, self8, sizeof self8, NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, want, -1, want8, sizeof want8, NULL, NULL);
+    // The newer of the two: an update replaces OdysseyRecomp.exe, not a renamed copy of an older one; a new download
+    // started under another name ("OdysseyRecomp (1).exe") replaces an older OdysseyRecomp.exe.
+    WIN32_FILE_ATTRIBUTE_DATA a, b;
+    bool have = GetFileAttributesExW(want, GetFileExInfoStandard, &b);
+    bool newer = !have || (GetFileAttributesExW(self, GetFileExInfoStandard, &a) && CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime) > 0);
+    if (newer && !CopyFileW(self, want, FALSE)) {
+        fprintf(stderr, "[plat] started as %s; can't make %s (error %lu)\n", self8, want8, GetLastError());
+        if (!have) own_name_fatal(self8, "rename it back");
+    }
+    fprintf(stderr, "[plat] started as %s: restarting as %s (the game code loads it by that name)\n", self8, want8);
+    fflush(stderr);
+    STARTUPINFOW si = {.cb = sizeof si};
+    PROCESS_INFORMATION pi;
+    if (!CreateProcessW(want, GetCommandLineW(), NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &si, &pi))
+        own_name_fatal(self8, "rename it back");
+    HANDLE job = CreateJobObjectW(NULL, NULL);  // (as plat_exec: the game ends with this stand-in)
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = {.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK};  // (the updater outlives us)
+    if (job && SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li))
+        AssignProcessToJobObject(job, pi.hProcess);
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    ExitProcess(code);
+}
+
 void plat_init(void) {
     log_to_file_without_console();
     require_cpu();
+    own_name();
+    // ODYSSEY_PRIORITY=low (tools/hidden_run.sh): a test that runs while the player uses the PC stays out of the way
+    if (getenv("ODYSSEY_PRIORITY") && !strcmp(getenv("ODYSSEY_PRIORITY"), "low"))
+        SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
     _fmode = _O_BINARY;  // fopen/open default to binary (the runtime's "r"/"w" files are binary or LF text)
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
@@ -418,7 +518,7 @@ void plat_exec(char *const argv[]) {
     }
     if (!ok) return;
     HANDLE job = CreateJobObjectW(NULL, NULL);  // (kept open until we exit: closing it kills the job's processes)
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = {.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = {.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK};  // (the updater outlives us)
     if (job && SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li))
         AssignProcessToJobObject(job, pi.hProcess);
     ResumeThread(pi.hThread);
@@ -487,6 +587,32 @@ static void invalid_parameter(const wchar_t *expr, const wchar_t *fn, const wcha
     (void)expr, (void)fn, (void)file, (void)line, (void)r;  // (all NULL in the release C runtime)
     fprintf(stderr, "\n*** C runtime: invalid parameter\n");
     rt_fatal_trace();
+}
+
+// Every guest thread needs a deep host stack (guest recursion runs on it: 256 MB), but a thread's stack size on
+// Windows is committed in full: 25 threads took ~6.4 GB of commit, and 8 GB PCs ran out of memory for the GPU driver
+// ("Out of graphics memory" at 540p on a Ryzen 5600G, GitHub #32). So the thread runs its work on a fiber whose stack is
+// reserved and committed as it grows, like the main thread's.
+typedef struct { void (*fn)(void *); void *arg, *back; } BigStack;
+static void WINAPI big_stack_entry(void *p) {
+    BigStack *b = p;
+    b->fn(b->arg);
+    SwitchToFiber(b->back);
+}
+bool plat_stacks_committed(void) { return true; }
+void plat_run_on_big_stack(void (*fn)(void *), void *arg, uint64_t reserve) {
+    bool was_fiber = IsThreadAFiber();
+    BigStack b = {fn, arg, was_fiber ? GetCurrentFiber() : ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH)};
+    void *f = b.back ? CreateFiberEx(256 << 10, (SIZE_T)reserve, FIBER_FLAG_FLOAT_SWITCH, big_stack_entry, &b) : NULL;
+    if (!f) {  // (no fiber: on this thread's own stack, as it is)
+        fprintf(stderr, "[plat] no fiber for a %llu MB stack (error %lu)\n", (unsigned long long)(reserve >> 20), GetLastError());
+        if (b.back && !was_fiber) ConvertFiberToThread();
+        fn(arg);
+        return;
+    }
+    SwitchToFiber(f);
+    DeleteFiber(f);
+    if (!was_fiber) ConvertFiberToThread();
 }
 
 void plat_crash_handler_install(void) {
@@ -645,3 +771,5 @@ void plat_terminate(void) {
     plat_log_flush();  // (the log's last lines through log_tee first)
     TerminateProcess(GetCurrentProcess(), 0);
 }
+
+bool plat_replace_file(const char *from, const char *to) { return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING) != 0; }

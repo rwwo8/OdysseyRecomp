@@ -191,6 +191,12 @@ int main(int argc, char **argv) {
         else if (argv[i][0] != '-') root = arg_root;
     }
     rt_paths_init();  // the data root becomes the working directory (runtime/paths.h)
+    // OdysseyRecomp.log is the only .log in the install: RecompLauncher attached an older side log (cache/prepare.log,
+    // update/*.log) to players' reports instead of the game's own (0.2.9). Those are .txt now; old ones go.
+    {
+        const char *old_logs[] = {"cache/prepare.log", "update/check.log", "update/download.log", "update/unpack.log", "update/apply.log"};
+        for (size_t i = 0; i < sizeof old_logs / sizeof *old_logs; i++) remove(old_logs[i]);
+    }
     if (getenv("ODYSSEY_GLYPHS_TEST")) {  // (test) the button font per icon set as PNGs (runtime/nvn/glyphs.c)
         extern void glyphs_selftest(const char *dir);
         glyphs_selftest(getenv("ODYSSEY_GLYPHS_TEST"));

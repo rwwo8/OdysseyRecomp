@@ -33,6 +33,9 @@ static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) neve
 // (built), pipeline links, builds done right in the draw (prog_need / run_job), frames held (a full-screen pass not
 // ready). The [hitch] line names the biggest as its cause.
 static uint64_t cum_block_ns, cum_link_ns, cum_build_ns, cum_held;
+// (0.3.0) what prog_need did in the draws (render thread): libraries from the driver's cache (found / not), a program's
+// remaining steps built right there. For the [hitch] lines.
+static struct { uint64_t n, ns; } need_hit, need_miss, need_built, l_hit, l_miss, l_built;
 static uint32_t prof_end_line[4096];  // passes ended, by the exec.c line that ended them (0: submit / present)
 uint64_t prof_views_created;  // textures.c vk_image_view cache misses
 uint64_t prof_up_ns = ~0ull;  // textures.c upload checks (~0: profiling off)
@@ -767,24 +770,30 @@ static bool sync_shaders(void) { return !g_draw_relaxed && builds_block(); }
 // present takes renderer_take_frame_incomplete) while the game, its sound and the build go on.
 // ODYSSEY_FULLSCREEN_WAIT=1: wait as before.
 static bool g_draw_must_wait;
+// (0.3.0) A draw into a layered target (cube map, 3D or array texture: the world map's environment cube, the colour
+// grading map) waits for its build in play too: the game draws those once, so a skipped draw leaves them empty for good
+// (in a scene's first frames, sync_shaders, they already waited). A likely cause of "the world map is black" (a 0.2.9
+// report), which itself was not reproduced.
+static bool g_draw_layered;
 static _Atomic bool g_frame_incomplete;
 bool renderer_take_frame_incomplete(void) { return atomic_exchange(&g_frame_incomplete, false); }
 static bool built(_Atomic int *state) {
     int s = atomic_load(state);
     static int fs_wait = -1;
     if (fs_wait < 0) fs_wait = getenv("ODYSSEY_FULLSCREEN_WAIT") != NULL;
-    if (s == 0 && g_draw_must_wait && !fs_wait && !sync_shaders()) {
+    if (s == 0 && g_draw_must_wait && !fs_wait && !sync_shaders() && !g_draw_layered) {
         if (!atomic_load(&g_frame_incomplete)) cum_held++;
         atomic_store(&g_frame_incomplete, true);
         return false;
     }
-    if (s == 0 && (sync_shaders() || g_draw_must_wait)) {
+    if (s == 0 && (sync_shaders() || g_draw_must_wait || g_draw_layered)) {
         uint64_t t0 = plat_now_ns();
         kernel_block_begin();  // (the core's other threads run meanwhile: loading)
         while ((s = atomic_load(state)) == 0 && plat_now_ns() - t0 < 10000000000ull) SDL_DelayNS(200000);
         cum_block_ns += plat_now_ns() - t0;
         if (shader_time_ms() >= 0 && (plat_now_ns() - t0) / 1e6 >= shader_time_ms())
             LOG("[shtime] draw waited %.1f ms for its build (%s)\n", (plat_now_ns() - t0) / 1e6,
+                g_draw_layered && !sync_shaders() ? "layered target" :
                 g_draw_must_wait && !sync_shaders() ? "full-screen pass" : "scene warm-up");
     }
     return s == 1;
@@ -924,8 +933,10 @@ void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
         else if (big == 10 && present_ns > dt / 2) cause = "present";
         else if (big == 10 && tex - l_tex > 8) cause = "new textures";
         LOG("[hitch] frame %llu: %.0f ms, cause: %s (waited for builds %.1f, built in draw %.1f, links %.1f ms; %llu draws "
-            "skipped, %d new textures, present %.1f", (unsigned long long)frame, dt / 1e6, cause, block, build, link,
-            (unsigned long long)skip, tex - l_tex, present_ns / 1e6);
+            "skipped, %d new textures, in draws: %llu from cache %.1f ms, %llu not %.1f, %llu built %.1f; present %.1f", (unsigned long long)frame, dt / 1e6, cause, block, build, link,
+            (unsigned long long)skip, tex - l_tex, (unsigned long long)(need_hit.n - l_hit.n), (need_hit.ns - l_hit.ns) / 1e6,
+            (unsigned long long)(need_miss.n - l_miss.n), (need_miss.ns - l_miss.ns) / 1e6,
+            (unsigned long long)(need_built.n - l_built.n), (need_built.ns - l_built.ns) / 1e6, present_ns / 1e6);
         if (prof)
             LOG("; backend exec %.1f (of which GPU waits %.1f), %llu draws, %llu submits", ex / 1e6, wt / 1e6,
                 (unsigned long long)(cum_draws - l_draws), (unsigned long long)(cum_submits - l_subs));
@@ -942,6 +953,7 @@ void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
         cmd_lock_stats(&lw, &lh);  // (per frame: only a hitch's own)
     }
     last_t = now; l_exec = cum_exec; l_wait = cum_wait; l_draws = cum_draws; l_subs = cum_submits;
+    l_hit = need_hit; l_miss = need_miss; l_built = need_built;
     l_block = cum_block_ns; l_link = cum_link_ns; l_build = cum_build_ns; l_held = cum_held; l_skip = stat_skipped; l_tex = tex;
 }
 
@@ -975,8 +987,19 @@ const char *renderer_stats(void) {
             n = strlen(stats_text);
         }
         extern int vk_live_textures(void);
-        snprintf(stats_text + n, sizeof stats_text - n, ", %d textures, ram %llu MB", vk_live_textures(),
-                 (unsigned long long)(plat_private_bytes() >> 20));
+#ifdef _WIN32
+        {   // (ODYSSEY_MEMMAP=<seconds>: once, where the process's memory is)
+            extern void plat_dump_private(void);
+            static int done;
+            static double at = -1;
+            if (at < 0) at = getenv("ODYSSEY_MEMMAP") ? atof(getenv("ODYSSEY_MEMMAP")) : 1e30;
+            if (!done && SDL_GetTicksNS() / 1e9 > at) { done = 1; plat_dump_private(); }
+        }
+#endif
+        // (guest: a few regions to query. Not the heaps: HeapSummary walks every heap on the render thread - 45-60 ms, a
+        // hitch every time; the memory log ODYSSEY_LOG_MEM has them)
+        snprintf(stats_text + n, sizeof stats_text - n, ", %d textures, ram %llu MB (guest %llu)", vk_live_textures(),
+                 (unsigned long long)(plat_private_bytes() >> 20), (unsigned long long)(plat_guest_committed() >> 20));
         if (g_vk.pbin) {  // (libraries created from saved data / compiled and saved)
             n = strlen(stats_text);
             extern uint32_t vk_libs_shared_take(void);
@@ -2038,14 +2061,22 @@ static void prog_need(Prog *p) {
     cum_build_ns += plat_now_ns() - t0;
 }
 static void prog_need_(Prog *p) {
-    if (atomic_load(&p->step) == PSTEP_LIBS && libs_from_cache(p)) return;
+    if (atomic_load(&p->step) == PSTEP_LIBS) {
+        uint64_t t0 = plat_now_ns();
+        bool hit = libs_from_cache(p);
+        if (hit) need_hit.n++, need_hit.ns += plat_now_ns() - t0;
+        else need_miss.n++, need_miss.ns += plat_now_ns() - t0;
+        if (hit) return;
+    }
     if (!sync_shaders() || p->huge) { prog_urge(p); return; }
+    uint64_t t1 = plat_now_ns();
     atomic_store(&p->urgent, true);
     t_build_here = true;
     if (atomic_load(&p->step) == PSTEP_TRANSLATE) translate_program(p);  // (a huge one goes on off-thread from there)
     if (atomic_load(&p->step) == PSTEP_COMPILE && !p->huge) compile_program(p);
     if (atomic_load(&p->step) == PSTEP_LIBS && !p->huge) build_libs(p);
     t_build_here = false;
+    need_built.n++, need_built.ns += plat_now_ns() - t1;
 }
 
 #define PROG_TAB 65536  // (open addressing, never shrinks: a full table skips new programs instead of hanging)
@@ -2222,10 +2253,12 @@ static void drawn_add(Prog *p) {
 // too: a new player's first frame of the Sand Kingdom (2026-11-02, cold caches) stood 2.4 s for the 450 libraries of
 // such programs (all drawn then), the loading screen before it 10 s long. ODYSSEY_PREWARM_KNOWN=0: as before.
 // ODYSSEY_PREWARM=0: programs build when first drawn; =2: bulk ones too.
+static void compute_hint(NvnProgram *np);
 void renderer_program_hint(NvnProgram *np, bool bulk) {
     static int on = -1, known_whole = -1;
     if (on < 0) { const char *e = getenv("ODYSSEY_PREWARM"); on = e ? atoi(e) : 1; }
     if (known_whole < 0) { const char *e = getenv("ODYSSEY_PREWARM_KNOWN"); known_whole = e ? atoi(e) != 0 : 1; }
+    if (on && g_vk.dev && (np->stage_mask & 32)) { compute_hint(np); return; }
     if (!on || !g_vk.dev || (np->stage_mask & 3) != 3) return;
     bool warm = false;
     bool known = drawn_has(prog_code_hash(np->stages[0].code_addr, np->stages[0].const_offset ? np->stages[0].const_offset : 0x10000,
@@ -2539,7 +2572,7 @@ typedef struct {
     uint32_t write_mask[8];
 } PipeKey;
 
-typedef struct { PipeKey k; uint64_t hash; VkPipeline pipe; _Atomic int state; bool link_later; } Pipe;  // state: 0 building, 1 ready, 2 failed
+typedef struct { PipeKey k; uint64_t hash; VkPipeline pipe; _Atomic int state; bool link_later; uint64_t t_need; } Pipe;  // state: 0 building, 1 ready, 2 failed
 // (link_later: its link waits for a frame with link time left - link_budget_ok)
 #define PIPE_TAB 65536  // (as PROG_TAB)
 static struct { uint64_t key; Pipe *pipe; } pipe_tab[PIPE_TAB];
@@ -2644,7 +2677,47 @@ static void set_core_state(VkCommandBuffer cb, const PipeKey *k) {
     }
 }
 
+// (0.3.0) Shaders the driver crashed on while building their pipeline (runtime/dispatch.c note_driver_crash, from this
+// thread's t_building): left out on that driver - their draws skipped, the game goes on (GitHub #34).
+static __thread uint64_t t_building[2];
+static bool build_keys(uint64_t k[2]) { k[0] = t_building[0], k[1] = t_building[1]; return k[0] || k[1]; }
+static uint64_t (*bad_keys)[2];
+static int nbad;
+static void bad_load(void) {
+    extern char g_vk_driver_tag[64];
+    extern bool (*rt_build_keys_hook)(uint64_t k[2]);
+    rt_build_keys_hook = build_keys;
+    FILE *f = fopen("cache/bad_shaders.txt", "r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+        unsigned long long a, b;
+        char tag[128] = "";
+        if (sscanf(line, "%llx %llx %127[^\r\n]", &a, &b, tag) < 2 || strcmp(tag, g_vk_driver_tag)) continue;
+        bad_keys = realloc(bad_keys, sizeof *bad_keys * (size_t)(nbad + 1));
+        bad_keys[nbad][0] = a, bad_keys[nbad][1] = b;
+        nbad++;
+        LOG("[vk] shader %016llx/%016llx left out: this driver crashed building it before (cache/bad_shaders.txt)\n", a, b);
+    }
+    fclose(f);
+}
+static bool bad_shader(const uint64_t k[2]) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, bad_load);
+    for (int i = 0; i < nbad; i++)
+        if ((!bad_keys[i][0] || bad_keys[i][0] == k[0]) && (!bad_keys[i][1] || bad_keys[i][1] == k[1])) return true;
+    return false;
+}
+
+static void build_pipeline_(void *arg);
 static void build_pipeline(void *arg) {
+    Pipe *pp = arg;
+    if (bad_shader(pp->k.prog->spv_key)) { atomic_store(&pp->state, 2); return; }
+    t_building[0] = pp->k.prog->spv_key[0], t_building[1] = pp->k.prog->spv_key[1];
+    build_pipeline_(arg);
+    t_building[0] = t_building[1] = 0;
+}
+static void build_pipeline_(void *arg) {
     Pipe *pp = arg;
     PipeKey *k = &pp->k;
     VkPipelineShaderStageCreateInfo stages[2] = {
@@ -2706,6 +2779,9 @@ static void build_pipeline(void *arg) {
     uint64_t t0 = plat_now_ns();
     VkResult r = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pi, NULL, &pp->pipe);
     shader_time_log("pipeline", k->prog->code[1], t0);
+    if (pp->t_need && shader_time_ms() >= 0)  // (a draw's: queued at t_need, started at t0)
+        LOG("[shtime] pipeline %llx for a draw: waited %.1f ms in the queue, built in %.1f ms\n", (unsigned long long)k->prog->code[1],
+            (t0 - pp->t_need) / 1e6, (plat_now_ns() - t0) / 1e6);
     if (r != VK_SUCCESS) {
         static int n;
         if (n++ < 10) LOG("[vk] pipeline creation failed: %d\n", r);
@@ -3053,7 +3129,15 @@ static void lib_save_binary(const Prog *p, VkPipeline lib, bool frag, int fill, 
 
 // cached_only: only if the driver has it compiled already (otherwise VK_NULL_HANDLE right away)
 bool g_pcache_had_data;  // (device.c) cache/vk_pipelines.bin had data at the start
-static VkPipeline shader_lib_make(Prog *p, bool frag, int fill, bool cached_only) {  // (fill: bit 0 filled, bit 1 depth clamp)
+static VkPipeline shader_lib_make_(Prog *p, bool frag, int fill, bool cached_only);
+static VkPipeline shader_lib_make(Prog *p, bool frag, int fill, bool cached_only) {  // (bad_shader, t_building)
+    if (p->spv_key[0] && p->spv_key[1] && bad_shader(p->spv_key)) return VK_NULL_HANDLE;
+    t_building[0] = frag ? 0 : p->spv_key[0], t_building[1] = frag ? p->spv_key[1] : 0;  // (a library: that stage alone)
+    VkPipeline l = shader_lib_make_(p, frag, fill, cached_only);
+    t_building[0] = t_building[1] = 0;
+    return l;
+}
+static VkPipeline shader_lib_make_(Prog *p, bool frag, int fill, bool cached_only) {  // (fill: bit 0 filled, bit 1 depth clamp)
     VkPipelineShaderStageCreateInfo stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                              .stage = frag ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT,
                                              .module = frag ? p->fs : p->vs, .pName = "main"};
@@ -3658,10 +3742,12 @@ static bool precompile_collect(const char *out, int nt) {
     }
     for (int i = 0; i < nt; i++) pthread_join(th[i], NULL);
     int ni = atomic_load(&pc_items_n);
-    FILE *f = fopen("cache/precompile.list.tmp", "wb");
+    char tmp[300];
+    snprintf(tmp, sizeof tmp, "%s.tmp", out);
+    FILE *f = fopen(tmp, "wb");
     bool ok = f && fwrite(pc_items, sizeof *pc_items, (size_t)ni, f) == (size_t)ni;
     if (f) ok = fclose(f) == 0 && ok;
-    if (ok) { remove(out); ok = rename("cache/precompile.list.tmp", out) == 0; }
+    if (ok) { remove(out); ok = rename(tmp, out) == 0; }
     LOG("[precompile] %d programs translated on %d threads in %.1f s, %d of them drawn before: compiled\n", pc_n, nt,
         (plat_now_ns() - t0) / 1e9, ni);
     free(pc_items);
@@ -3714,23 +3800,32 @@ int vk_prepare_main(const char *list) {
     // (no pipeline binaries: the libraries go into the game's pipeline cache instead - device.c vk_pcache_load_headless)
     bool bins = g_vk.pbin && pbin_init();
     extern void vk_pcache_load_headless(void);
-    extern void vk_pipeline_cache_save(void);
-    if (!bins) {  // (one round: the cache holds what is compiled, so the process's memory is the cache - no NVIDIA here)
+    extern bool vk_pipeline_cache_save(void);
+    if (!bins) {  // (one round: the cache holds what is compiled, so the process's memory is the cache)
         LOG("[prep] no pipeline binaries on this GPU: compiled into the pipeline cache\n");
         vk_pcache_load_headless();
         pm_mem_limit = 0;
+        pm_base = 0;  // (a list an older version stopped in the middle of: what the cache holds goes by in no time)
+        atomic_store(&pm_next, 0);
+        remove("cache/precompile.next");
     }
+    uint64_t saved_at = plat_now_ns();
     pthread_t th[16];
     for (int i = 0; i < nt; i++) pthread_create(&th[i], NULL, pm_worker, NULL);
     for (int last = -1; atomic_load(&pm_exited) < nt; SDL_Delay(100)) {  // (the game's window shows it)
         int d = pm_base + atomic_load(&pm_done);
+        if (!bins && plat_now_ns() - saved_at > 30000000000ull) {  // (given up, or a driver's crash: not all of it lost)
+            vk_pipeline_cache_save();
+            saved_at = plat_now_ns();
+        }
         if (d != last && (f = fopen("cache/prepare.progress", "w"))) { fprintf(f, "%d %d 1\n", d, pm_n); fclose(f); last = d; }
     }
     for (int i = 0; i < nt; i++) pthread_join(th[i], NULL);
     int next = pm_base + atomic_load(&pm_done);  // (taken and finished: a worker stops before taking past the limit)
-    if (!bins) vk_pipeline_cache_save();
+    bool kept = bins || vk_pipeline_cache_save();
     LOG("[prep] %d programs (%d..%d of %d) on %d threads in %.1f s, %d libraries saved, %llu MB\n", next - pm_base, pm_base, next,
         pm_n, nt, (double)(plat_now_ns() - t0) / 1e9, atomic_load(&stat_bin_saves), (unsigned long long)(plat_private_bytes() >> 20));
+    if (!kept) return 4;  // (not saved: not done, the next start tries again)
     if (!all) return 0;
     if (next < pm_n) {
         if ((f = fopen("cache/precompile.next", "w"))) { fprintf(f, "%d\n", next); fclose(f); }
@@ -4194,7 +4289,7 @@ static int prec_count(void) {
 // (a few ms) instead of a compile in play. Those whose SPIR-V isn't there yet wait for a later start.
 static PipeRec *pw_recs;
 static int pw_n;
-static _Atomic int pw_next, pw_done, pw_built;
+static _Atomic int pw_next, pw_done, pw_built, pw_no_vs, pw_no_fs;
 static void *pw_worker(void *a) {
     (void)a;
     for (int i; (i = atomic_fetch_add(&pw_next, 1)) < pw_n; atomic_fetch_add(&pw_done, 1)) {
@@ -4202,8 +4297,12 @@ static void *pw_worker(void *a) {
         size_t nv = 0, nf = 0;
         uint32_t *sv = vk_spirv_by_key(r->spv[0], &nv);
         uint32_t *sf = sv ? vk_spirv_by_key(r->spv[1], &nf) : NULL;
+        if (!sv) atomic_fetch_add(&pw_no_vs, 1);
+        else if (!sf) atomic_fetch_add(&pw_no_fs, 1);
+        if (!sf && getenv("ODYSSEY_LOG_PW_MISS")) LOG("[pw] miss %d of %d (%s)\n", i, pw_n, sv ? "fs" : "vs");
         if (sf) {
             Prog *p = calloc(1, sizeof *p);
+            p->spv_key[0] = r->spv[0], p->spv_key[1] = r->spv[1];  // (bad_shader, and its own crash record)
             p->nbinds = vk_reflect(sv, nv, p->binds, MAX_BIND);
             p->nbinds += vk_reflect(sf, nf, p->binds + p->nbinds, MAX_BIND - p->nbinds);
             p->vs = vk_module(sv, nv);
@@ -4230,7 +4329,7 @@ static void *pw_worker(void *a) {
 }
 static int prepare_whole_pipelines(int nt) {
     extern void vk_pcache_load_headless(void);
-    extern void vk_pipeline_cache_save(void);
+    extern bool vk_pipeline_cache_save(void);
     uint64_t t0 = plat_now_ns();
     pthread_mutex_lock(&prec_lock);
     if (prec_ready() && prec_n) {
@@ -4268,8 +4367,9 @@ static int prepare_whole_pipelines(int nt) {
     }
     for (int i = 0; i < nt; i++) pthread_join(th[i], NULL);
     vk_pipeline_cache_save();
-    LOG("[prep] %d of %d remembered pipelines built whole on %d threads in %.1f s\n", atomic_load(&pw_built), pw_n, nt,
-        (plat_now_ns() - t0) / 1e9);
+    LOG("[prep] %d of %d remembered pipelines built whole on %d threads in %.1f s (no vertex SPIR-V %d, no fragment SPIR-V "
+        "%d)\n", atomic_load(&pw_built), pw_n, nt,
+        (plat_now_ns() - t0) / 1e9, atomic_load(&pw_no_vs), atomic_load(&pw_no_fs));
     free(pw_recs);
     return 0;
 }
@@ -5211,10 +5311,22 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
 }
 
 // ================================================================== compute
-typedef struct { Prog p; ShaderInfo *si; VkPipeline pipe; uint32_t local[3]; } CsProg;
+typedef struct { Prog p; ShaderInfo *si; VkPipeline pipe; uint32_t local[3];
+                 uint64_t code, sum; uint32_t const_offset;
+                 _Atomic int claimed, translated, building; } CsProg;  // (taken by: its translation, its pipeline build)
 
-static void build_compute(void *arg) {
+static void build_compute_(CsProg *cp);
+static void build_compute(void *arg) {  // (once: a worker's job, or the dispatch that got to it first)
     CsProg *cp = arg;
+    int e = 0;
+    if (!atomic_compare_exchange_strong(&cp->building, &e, 1)) return;
+    uint64_t k[2] = {cp->sum, 0x6373};  // ("cs")
+    if (bad_shader(k)) { atomic_store(&cp->p.state, 2); return; }
+    t_building[0] = k[0], t_building[1] = k[1];
+    build_compute_(cp);
+    t_building[0] = t_building[1] = 0;
+}
+static void build_compute_(CsProg *cp) {
     size_t n = 0;
     uint32_t *spv = vk_glsl_to_spirv(cp->si->msl, STAGE_COMPUTE, "cs", &n);
     if (!spv) { atomic_store(&cp->p.state, 2); return; }
@@ -5236,47 +5348,105 @@ static void build_compute(void *arg) {
 }
 
 #define CS_TAB 2048
-static struct CsEnt { uint64_t addr; CsProg *cp; } g_cs_tab[CS_TAB];  // compute programs by code address
+// compute programs by code address and its content (an address can hold another shader later); cs_lock: the game's
+// threads set them up ahead, the render thread dispatches
+static struct CsEnt { uint64_t addr, sum; CsProg *cp; } g_cs_tab[CS_TAB];
+static pthread_mutex_t cs_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static CsProg *compute_program(NvnProgram *np) {
-    NvnShaderStage *ss = &np->stages[5];
-    if (!ss->code_addr) return NULL;
-    struct CsEnt *tab = g_cs_tab;
-    int n = g_cs_n;
-    for (int i = 0; i < n; i++) if (tab[i].addr == ss->code_addr) return tab[i].cp;
-    CsProg *cp = calloc(1, sizeof *cp);
-    if (n < CS_TAB) { tab[n].addr = ss->code_addr; tab[n].cp = cp; g_cs_n = n + 1; }
+// The shader's content: from its code's start (compute code has no header before it) up to its constants, 512 bytes at
+// most (hashed at every dispatch).
+static uint64_t cs_sum(uint64_t code, uint32_t const_offset) {
+    size_t n = const_offset && const_offset < 512 ? const_offset : const_offset ? 512 : 64;
+    return hmix(1469598103934665603ull, (const void *)(uintptr_t)code, n);
+}
+// (its translation; the pipeline after it: build_compute) false: the code isn't what was set up any more
+static bool cs_translate(CsProg *cp) {
+    if (cs_sum(cp->code, cp->const_offset) != cp->sum) return false;
     maxwell_gmem_base = HEAP_BASE;
     maxwell_gmem_size = HEAP_MAX;
     ShaderKey k = {0};
     k.glsl = 1;
     pthread_mutex_lock(&translate_lock);
-    cp->si = maxwell_translate((const uint8_t *)(uintptr_t)ss->code_addr, ss->const_offset ? ss->const_offset : 0x10000, STAGE_COMPUTE, &k);
+    ShaderInfo *si = maxwell_translate((const uint8_t *)(uintptr_t)cp->code, cp->const_offset ? cp->const_offset : 0x10000, STAGE_COMPUTE, &k);
     pthread_mutex_unlock(&translate_lock);
-    cp->p.vi = cp->si;
-    if (getenv("ODYSSEY_LOG_COMPUTE") && ss->control) {  // (control words around the work group size @0x748)
-        const uint32_t *cw = (const uint32_t *)(ss->control + 0x730);
-        LOG("[compute] cs %llx control @0x730:", (unsigned long long)ss->code_addr);
-        for (int i = 0; i < 16; i++) LOG(" %x", cw[i]);
-        LOG("\n");
-    }
-    if (!cp->si->msl) {
-        LOG("[compute] translate failed: %s (code %llx)\n", cp->si->error, (unsigned long long)ss->code_addr);
+    cp->si = cp->p.vi = si;
+    if (!si->msl) {
+        LOG("[compute] translate failed: %s (code %llx)%c", si->error, (unsigned long long)cp->code, 10);
         atomic_store(&cp->p.state, 2);
-        return cp;
-    }
+    } else save_glsl(si->msl, cp->code, "cs");
+    atomic_store(&cp->translated, 1);
+    return true;
+}
+static void cs_ahead_job(void *arg) {
+    CsProg *cp = arg;
+    int e = 0;
+    if (!atomic_compare_exchange_strong(&cp->claimed, &e, 1)) return;  // (a dispatch got to it first)
+    if (!cs_translate(cp)) { atomic_store(&cp->claimed, 0); return; }
+    if (cp->si->msl) queue_job(build_compute, cp, 0);
+}
+static CsProg *cs_entry(const NvnShaderStage *ss, bool *made) {  // found, or new (not translated yet)
+    uint64_t sum = cs_sum(ss->code_addr, ss->const_offset);
+    pthread_mutex_lock(&cs_lock);
+    for (int i = 0; i < g_cs_n; i++)
+        if (g_cs_tab[i].addr == ss->code_addr && g_cs_tab[i].sum == sum) {
+            CsProg *cp = g_cs_tab[i].cp;
+            pthread_mutex_unlock(&cs_lock);
+            *made = false;
+            return cp;
+        }
+    CsProg *cp = calloc(1, sizeof *cp);
+    cp->code = ss->code_addr;
+    cp->sum = sum;
+    cp->const_offset = ss->const_offset;
     for (int i = 0; i < 3; i++) {
         cp->local[i] = ss->control ? *(const uint32_t *)(ss->control + 0x748 + 4 * i) : 1;
         if (!cp->local[i]) cp->local[i] = 1;
     }
-    save_glsl(cp->si->msl, ss->code_addr, "cs");
+    g_cs_tab[g_cs_n < CS_TAB ? g_cs_n++ : (int)(sum % CS_TAB)] = (struct CsEnt){ss->code_addr, sum, cp};  // (full: an old one goes)
+    pthread_mutex_unlock(&cs_lock);
+    *made = true;
+    return cp;
+}
+// (0.3.0) A compute shader the game sets up: translated and compiled on the workers then. It was built at its first
+// dispatch, on the render thread while a scene warms up (and all through the opening, which has no stage scene): three
+// of them froze a new game's opening for 406, 489 and 825 ms on a cold driver. ODYSSEY_CS_AHEAD=0: as before.
+static void compute_hint(NvnProgram *np) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("ODYSSEY_CS_AHEAD"); on = !e || atoi(e); }
+    if (!on || !np->stages[5].code_addr) return;
+    bool made;
+    CsProg *cp = cs_entry(&np->stages[5], &made);
+    if (made) queue_translate(cs_ahead_job, cp, 1);
+    if (getenv("ODYSSEY_LOG_COMPUTE"))
+        LOG("[cstime] set up cs %llx frame %llu%s%c", (unsigned long long)np->stages[5].code_addr,
+            (unsigned long long)renderer_present_count(), made ? " new" : "", 10);
+}
+static CsProg *compute_program(NvnProgram *np) {
+    NvnShaderStage *ss = &np->stages[5];
+    if (!ss->code_addr) return NULL;
+    bool made;
+    CsProg *cp = cs_entry(ss, &made);
+    int e = 0;
+    uint64_t t0 = plat_now_ns();
+    if (atomic_load(&cp->claimed) || !atomic_compare_exchange_strong(&cp->claimed, &e, 1)) {
+        // (set up ahead. Its job may still be queued behind others: while builds block, this dispatch takes it over)
+        if (atomic_load(&cp->translated) && cp->si->msl && !atomic_load(&cp->building) && sync_shaders()) run_job(build_compute, cp);
+        return cp;
+    }
+    if (!cs_translate(cp)) { atomic_store(&cp->claimed, 0); return cp; }
+    if (!cp->si->msl) return cp;
+    uint64_t t1 = plat_now_ns();
     run_job(build_compute, cp);
+    if (getenv("ODYSSEY_LOG_COMPUTE"))
+        LOG("[cstime] built at its dispatch cs %llx frame %llu: translate %.1f ms, build %.1f ms%c", (unsigned long long)ss->code_addr,
+            (unsigned long long)renderer_present_count(), (t1 - t0) / 1e6, (plat_now_ns() - t1) / 1e6, 10);
     return cp;
 }
 
 static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     snap_reason = "compute"; snapshots_invalidate(NULL);
     g_draw_relaxed = false;
+    g_draw_layered = false;
     if (!st.program || !gx || !gy || !gz) return;
     CsProg *cp = compute_program(st.program);
     if (!cp || !built(&cp->p.state)) { stat_skipped++; return; }
@@ -5389,6 +5559,11 @@ static bool ui2d_covers_screen(const float *u, uint64_t size) {
     return lo <= -639.0f && hi >= 639.0f;
 }
 
+static bool getenv_bool_cached_no_layered_wait(void) {  // ODYSSEY_LAYERED_WAIT=0: layered draws skipped in play, as before
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("ODYSSEY_LAYERED_WAIT"); v = e && !strcmp(e, "0"); }
+    return v;
+}
 static void draw_(CmdRec *r, bool indexed) {
     if (prof) prof_tp_ = SDL_GetTicksNS();
     g_draw_relaxed = false;
@@ -5399,7 +5574,8 @@ static void draw_(CmdRec *r, bool indexed) {
         static int all = -1;
         if (all < 0) { const char *e = getenv("ODYSSEY_WARMUP_WAIT"); all = e && !strcmp(e, "all"); }
         NvnTexture *t0 = st.rt.ncolor ? st.rt.color[0] : st.rt.depth;
-        bool once = g_draw_must_wait || !t0 || t0->depth > 1 || (uint64_t)t0->width * t0->height <= 256 * 256;
+        g_draw_layered = t0 && (t0->depth > 1 || t0->target == 8 || t0->target == 9) && !getenv_bool_cached_no_layered_wait();
+        bool once = g_draw_must_wait || !t0 || t0->depth > 1 || t0->target == 8 || t0->target == 9 || (uint64_t)t0->width * t0->height <= 256 * 256;
         g_draw_relaxed = !all && !once;
     }
     ShaderKey vkey, fkey;
@@ -5570,6 +5746,7 @@ static void draw_(CmdRec *r, bool indexed) {
     if (!pp) {
         pp = calloc(1, sizeof *pp);
         pp->k = kc;
+        pp->t_need = plat_now_ns();
         pipe_tab[pslot].key = ph;
         pipe_tab[pslot].pipe = pp;
         static int logp = -1;

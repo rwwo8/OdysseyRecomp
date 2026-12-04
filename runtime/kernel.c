@@ -126,6 +126,13 @@ int kernel_data_regions(uint64_t *addr, uint64_t *size, int max) {
     return n;
 }
 
+static void region_reserve(uint64_t addr, uint64_t size, uint32_t type, uint32_t perm) {  // (listed, not backed)
+    if (nregions == 1024) FATAL("too many regions\n");
+    int i = nregions++;
+    while (i > 0 && regions[i - 1].addr > addr) { regions[i] = regions[i - 1]; i--; }
+    regions[i] = (Region){addr, size, type, perm};
+}
+
 static void region_add(uint64_t addr, uint64_t size, uint32_t type, uint32_t perm) {
     if (nregions == 1024) FATAL("too many regions\n");
     plat_commit(addr, size);  // back it before the OS writes there (Windows: file reads into the heap)
@@ -202,7 +209,7 @@ void rt_unwind_point(void) {
     if (__builtin_expect(g_rt_unwind, 0) && t_cur) longjmp(t_cur->unwind, 1);
 }
 
-static void *thread_main(void *arg) {
+static void thread_run(void *arg) {
     KThread *t = arg;
     t_cur = t;
     crash_handler_install();
@@ -217,6 +224,10 @@ static void *thread_main(void *arg) {
     kernel_signal(&t->obj);
     pthread_mutex_unlock(&g_klock);
     t_cur = NULL;
+}
+static void *thread_main(void *arg) {
+    if (plat_stacks_committed()) plat_run_on_big_stack(thread_run, arg, 256ull << 20);
+    else thread_run(arg);
     return NULL;
 }
 
@@ -246,7 +257,8 @@ static KThread *thread_new(uint64_t entry, uint64_t arg, uint64_t stack_top, int
 static void thread_start(KThread *t) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 256ull << 20);  // guest recursion runs on the host stack
+    // guest recursion runs on the host stack: 256 MB (Windows: on a fiber's stack, reserved only - thread_main)
+    pthread_attr_setstacksize(&attr, plat_stacks_committed() ? 1ull << 20 : 256ull << 20);
     t->started = true;
     pthread_create(&t->host, &attr, thread_main, t);
     pthread_attr_destroy(&attr);
@@ -830,6 +842,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
             x[0] = 0xD401;  // (invalid memory region)
             break;
         }
+        LOG("[kernel] MapSharedMemory %llx+%llx\n", (unsigned long long)x[1], (unsigned long long)x[2]);
         memset((void *)x[1], 0, x[2]);
         s->guest_addr = x[1];  // HLE services write straight into the guest's mapping
         region_add(x[1], x[2], 6, 3);
@@ -1070,6 +1083,13 @@ void kernel_init(void) {
     }
     // Reserve the heap, alias, stack, and TLS regions.
     region_add(TLS_BASE, TLS_SIZE, 0xC, 3);
+    // The host's own guest-visible areas (the HLE functions' fake addresses, hle_alloc's heap) are taken, never free:
+    // the SDK maps shared memory at a random free address, and in the HLE heap it met host objects there (a boot crash
+    // in nn::hid::GetTouchScreenState reading the touch screen's lifo at 0x7092c04400, 2026-12-04; mapping it also
+    // zeroes what hle_alloc gave out there). The heap looks like ordinary memory (the guest gets pointers into it), the fake
+    // addresses inaccessible; neither committed here (hle_alloc commits as it goes).
+    region_reserve(HLE_BASE, HLE_SIZE, 0x10, 0);
+    region_reserve(HLE_HEAP, HLE_HEAP_SIZE, 5, 3);
     for (int i = 0; i < g_nmodules; i++) {
         Module *m = &g_modules[i];
         region_add(m->base + m->text_off, m->ro_off - m->text_off, 3, 5);

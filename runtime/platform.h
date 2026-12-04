@@ -18,6 +18,12 @@ extern "C" {
 // ---- guest address space
 // Claim [lo, hi) for the guest at exactly that address, readable/writable (pages may be backed lazily).
 bool plat_reserve_guest(uint64_t lo, uint64_t hi);
+// Runs fn(arg) on a stack of `reserve` bytes that is only reserved, its pages committed as it grows (Windows: a thread's
+// stack size is committed in full; elsewhere: fn runs here, on the thread's own stack). Returns when fn does.
+void plat_run_on_big_stack(void (*fn)(void *), void *arg, uint64_t reserve);
+// false: the platform's threads already reserve without committing (pthread_attr_setstacksize is enough)
+bool plat_stacks_committed(void);
+bool plat_replace_file(const char *from, const char *to);  // (in one step: `to` is never missing)
 // Make sure [addr, addr+size) inside the guest window is backed (before the OS itself writes there, e.g.
 // file reads); a no-op where the whole window is backed from the start.
 void plat_commit(uint64_t addr, uint64_t size);
@@ -70,6 +76,7 @@ const char *plat_symbol(uint64_t pc, uint64_t *offset);
 void plat_print_backtrace(void);
 uint64_t plat_private_bytes(void);  // memory committed by this process (the status line; 0 where unknown)
 uint64_t plat_guest_bytes(void);    // ... of it in the guest address space (0 where unknown)
+uint64_t plat_guest_committed(void);  // ... of it in the guest window (0 where unknown)
 uint64_t plat_heap_bytes(void);     // ... of it in the process's heaps (malloc; 0 where unknown)
 void plat_heap_histogram(void);     // the heaps' blocks by size, to stderr (ODYSSEY_HEAP_HIST; Windows)
 void plat_heap_check(const char *where);  // ODYSSEY_HEAPCHECK=1: stop at the first check that finds the heap corrupted

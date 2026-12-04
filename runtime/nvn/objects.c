@@ -906,6 +906,12 @@ static void set_shaders(Cpu *c, int stride) {
         p->stages[stage].const_size = *(const uint32_t *)(control + 0x6FC);
         p->stage_mask |= 1u << stage;
     }
+#ifndef __APPLE__
+    if (p->stage_mask & 32) {  // (a compute shader: compiled ahead too)
+        extern void renderer_program_hint(NvnProgram *p, bool bulk);
+        renderer_program_hint(p, setup_is_bulk(c));
+    }
+#endif
     if ((p->stage_mask & 3) == 3) {
         static int logp = -1;  // (ODYSSEY_LOG_PROGS=1: when programs are set up, against their first draw: exec.c)
         if (logp < 0) logp = getenv("ODYSSEY_LOG_PROGS") != NULL;

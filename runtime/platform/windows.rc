@@ -1,10 +1,13 @@
 // The .exe's icon (Makefile: windres -I docs/icon). ID 1: Explorer and the taskbar use the first icon resource.
 1 ICON "icon.ico"
 
+// UTF-8 as the process code page (windows.manifest; 24 = RT_MANIFEST)
+1 24 "windows.manifest"
+
 // What Explorer's properties and the Task Manager show
 1 VERSIONINFO
-FILEVERSION 0, 2, 7, 0
-PRODUCTVERSION 0, 2, 7, 0
+FILEVERSION 0, 3, 0, 0
+PRODUCTVERSION 0, 3, 0, 0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -14,8 +17,8 @@ BEGIN
         BEGIN
             VALUE "FileDescription", "Odyssey Recomp"
             VALUE "ProductName", "Odyssey Recomp"
-            VALUE "FileVersion", "0.2.9"
-            VALUE "ProductVersion", "0.2.9"
+            VALUE "FileVersion", "0.3.0"
+            VALUE "ProductVersion", "0.3.0"
             VALUE "OriginalFilename", "OdysseyRecomp.exe"
             VALUE "LegalCopyright", "MIT License. Not affiliated with Nintendo."
         END

@@ -154,6 +154,24 @@ void vk_device_fault_report(void) {
             (unsigned long long)vend[i].vendorFaultData);
 }
 
+static void *pbin_dir_remove(void *a) {
+    (void)a;
+    DIR *d = opendir("cache/pbin");
+    if (!d) return NULL;
+    int n = 0;
+    for (struct dirent *e; (e = readdir(d));) {
+        if (e->d_name[0] == '.') continue;
+        char p[300];
+        snprintf(p, sizeof p, "cache/pbin/%s", e->d_name);
+        if (remove(p) == 0) n++;
+    }
+    closedir(d);
+    rmdir("cache/pbin");
+    remove("cache/pbin.off");
+    LOG("[vk] an earlier version's pipeline binaries removed (%d files)\n", n);
+    return NULL;
+}
+
 static void create_device(void) {
     uint32_t ne = 0;
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
@@ -229,7 +247,10 @@ static void create_device(void) {
         if (m5.maintenance5) ext[n_ext++] = VK_KHR_MAINTENANCE_5_EXTENSION_NAME;
     }
     // Pipeline binaries: a compiled shader library saved as data of our own, and created from that data in a later run
-    // or in another process - no compile (exec.c lib_binary_*). ODYSSEY_NO_PBIN=1: off.
+    // or in another process - no compile (exec.c lib_binary_*). Off since 0.3.0 (ODYSSEY_PBIN=1: on): on
+    // our RTX 4070 Ti the game's memory was 13.9-14.9 GB with them, 8.1-9.6 GB without (four runs in balanced order, the
+    // driver's cache empty each time: Cap and Sand; the preparation 82-83 s with, 79-80 s without; play the same). Why
+    // NVIDIA keeps that much per library made from a binary isn't known. Other GPUs not measured.
     VkPhysicalDevicePipelineBinaryFeaturesKHR pbf = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR};
     bool pbin_refused = false;  // (cache/pbin.off: this driver refused the binaries it made - exec.c lib_from_binary)
     {
@@ -241,7 +262,8 @@ static void create_device(void) {
             if (pbin_refused) LOG("[vk] pipeline binaries: this driver refused them before (cache/pbin.off)\n");
         }
     }
-    if (g_vk.gpl && m5.maintenance5 && has_ext(ep, ne, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) && !getenv("ODYSSEY_NO_PBIN") && !pbin_refused) {
+    if (g_vk.gpl && m5.maintenance5 && has_ext(ep, ne, VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) && !getenv("ODYSSEY_NO_PBIN") && !pbin_refused &&
+        getenv("ODYSSEY_PBIN") && atoi(getenv("ODYSSEY_PBIN"))) {
         VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &pbf};
         vkGetPhysicalDeviceFeatures2(g_vk.phys, &f2);
         pbf.pNext = NULL;
@@ -249,6 +271,13 @@ static void create_device(void) {
     }
     g_vk.pbin = pbf.pipelineBinaries;
     LOG("[vk] pipeline binaries: %s\n", g_vk.pbin ? "on" : "off");
+    if (!g_vk.pbin && !g_vk.headless) {  // (an earlier version's binaries: 2-3 GB nothing reads now, removed off-thread)
+        struct stat st;
+        if (stat("cache/pbin", &st) == 0) {
+            pthread_t th;
+            if (pthread_create(&th, NULL, pbin_dir_remove, NULL) == 0) pthread_detach(th);
+        }
+    }
     // (0.2.8, our own shader core) The state the Switch keeps in plain registers - blending, write masks, the vertex
     // layout - set per draw instead of baked into each pipeline: a program then needs one pipeline per set of target
     // formats instead of one per combination (the links when entering a place, draws skipped meanwhile; exec.c
@@ -414,34 +443,44 @@ void vk_pcache_load_headless(void) {
 }
 
 static pthread_mutex_t pcache_save_lock = PTHREAD_MUTEX_INITIALIZER;  // (the exit and an autosave at once)
-void vk_pipeline_cache_save(void) {
+_Atomic unsigned g_pcache_dirty;  // (exec.c: libraries and pipelines compiled since the last save)
+static _Atomic uint64_t pcache_size;  // (at the last save)
+bool vk_pipeline_cache_save(void) {   // false: not saved (the file stays as it was)
     pthread_mutex_lock(&pcache_save_lock);
     size_t sz = 0;
     void *data = NULL;
-    if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) == VK_SUCCESS && sz && (data = malloc(sz)) &&
-        vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS) {
+    bool ok = false;
+    for (int t = 0; t < 4 && !ok; t++) {  // (it grows while other threads compile: VK_INCOMPLETE, then again with more room)
+        if (vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, NULL) != VK_SUCCESS || !sz) break;
+        sz += (sz >> 4) + (1 << 20);
+        free(data);
+        data = malloc(sz);
+        ok = data && vkGetPipelineCacheData(g_vk.dev, g_vk.pcache, &sz, data) == VK_SUCCESS;
+    }
+    if (ok) {
         mkdir("cache", 0755);
         FILE *f = fopen("cache/vk_pipelines.bin.tmp", "wb");
-        if (f) {
-            bool ok = fwrite(data, 1, sz, f) == sz;
-            fclose(f);
-            if (ok) { remove("cache/vk_pipelines.bin"); rename("cache/vk_pipelines.bin.tmp", "cache/vk_pipelines.bin"); }
-        }
+        ok = f && fwrite(data, 1, sz, f) == sz;
+        if (f) ok = fclose(f) == 0 && ok;
+        ok = ok && plat_replace_file("cache/vk_pipelines.bin.tmp", "cache/vk_pipelines.bin");
+        if (ok) atomic_store(&pcache_size, sz);
+        else remove("cache/vk_pipelines.bin.tmp");
     }
+    if (!ok) LOG("[vk] the pipeline cache wasn't saved (%llu MB)\n", (unsigned long long)(sz >> 20));
     free(data);
     pthread_mutex_unlock(&pcache_save_lock);
+    return ok;
 }
 
 // The pipeline cache is also saved while playing, 30 s after new compiles, on a thread of its own: a crash or a killed
 // process lost every compile of the run (the next start compiled them all again), and NVIDIA's own shader cache holds
 // 1 GB by default, too little to keep a play-through's programs.
-_Atomic unsigned g_pcache_dirty;  // (exec.c: libraries and pipelines compiled since the last save)
 static _Atomic bool autosave_running;
 static _Atomic uint64_t autosave_ns;  // (how long the last one took: a big cache is saved less often)
 static void *autosave_thread(void *a) {
     (void)a;
     uint64_t t0 = plat_now_ns();
-    vk_pipeline_cache_save();
+    if (!vk_pipeline_cache_save()) atomic_fetch_add(&g_pcache_dirty, 1);  // (again next time)
     extern void vk_drawn_programs_save(void);
     vk_drawn_programs_save();
     atomic_store(&autosave_ns, plat_now_ns() - t0);
@@ -455,6 +494,8 @@ static void pcache_autosave(void) {
     static uint64_t last;
     uint64_t now = plat_now_ns(), every = 30000000000ull;
     if (atomic_load(&autosave_ns) * 20 > every) every = atomic_load(&autosave_ns) * 20;
+    uint64_t by_size = (atomic_load(&pcache_size) >> 20) * 200000000ull;  // (5 MB a second at most: 1 GB every 200 s)
+    if (by_size > every) every = by_size;
     if (!last) last = now;
     if (now - last < every || !atomic_load(&g_pcache_dirty) || atomic_load(&autosave_running)) return;
     last = now;
@@ -1527,6 +1568,11 @@ static void backend_present_locked(NvnTexture *t, bool handed) {
     float v[4], pv[8];
     memcpy(v, fd.v, sizeof v);
     memcpy(pv, fd.pv, sizeof pv);
+    {   // ODYSSEY_QUIT_AT=<frame> (tests): quit there, as the menu's Quit does (an SDL quit event)
+        static long quit_at = -1, presents;
+        if (quit_at < 0) quit_at = getenv("ODYSSEY_QUIT_AT") ? atol(getenv("ODYSSEY_QUIT_AT")) : 0;
+        if (quit_at && ++presents == quit_at) { SDL_Event q = {.type = SDL_EVENT_QUIT}; SDL_PushEvent(&q); }
+    }
     static long menu_at = -1;  // ODYSSEY_MENU_AT=<frame> (tests): the menu opens there
     if (menu_at < 0) menu_at = getenv("ODYSSEY_MENU_AT") ? atol(getenv("ODYSSEY_MENU_AT")) : 0;
     if (menu_at && (long)total_frames + 1 == menu_at) { extern void menu_test_open(void); menu_test_open(); }
@@ -1758,6 +1804,7 @@ void ui_window_init(void) {
     // overlay's notice): SDL minimised it, and every return switched the display's mode twice - black for a second.
     SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
     settings_load();
+    { extern void input_steam_reveal(void); input_steam_reveal(); }  // (Steam Input's hidden controllers: their gyro)
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) FATAL("SDL_Init: %s\n", SDL_GetError());
     int win_w = 1280, win_h = 720;
     if (getenv("ODYSSEY_WINDOW")) sscanf(getenv("ODYSSEY_WINDOW"), "%dx%d", &win_w, &win_h);
@@ -1800,7 +1847,7 @@ static struct {
     int stage;        // 0: not begun, 1: the precompile's rounds, 2: the listed programs, 3: done
     PlatProc pr;
     bool pre, list;
-    char key[64];
+    char key[160];
     uint64_t t0;
     int round, code, done, total, phase;
     float frac;
@@ -1813,12 +1860,25 @@ static bool prep_spawn(const char *what) {
     pp.phase = 1;
     if (!plat_exe_path(exe, sizeof exe)) return false;
     const char *argv[] = {exe, "--prepare-shaders", what, "--data-root", rt_data_root(), NULL};
-    pp.pr = plat_spawn(argv, "cache/prepare.log", true);
+    // (.txt, not .log: RecompLauncher attached it to players' reports instead of OdysseyRecomp.log, 0.2.9)
+    pp.pr = plat_spawn(argv, "cache/prepare.txt", true);
     if (!pp.pr) LOG("[prep] the preparation's process didn't start\n");
     return pp.pr != 0;
 }
 
 static void prep_finish(void) {
+    // (0.3.0) GPUs without pipeline binaries: the preparation's process wrote cache/vk_pipelines.bin after this one had
+    // read it (the launcher's window makes the device before Play). It was never read, and this process's next save
+    // wrote over it: what it prepared was lost, but for the driver's own cache.
+    if (g_vk.dev && !g_vk.headless && !g_vk.pbin) {
+        uint64_t t0 = plat_now_ns();
+        vk_pcache_load_headless();
+        extern bool g_pcache_had_data;
+        g_pcache_had_data = true;
+        struct stat st;
+        LOG("[prep] what it made: %llu MB read in %.1f s\n",
+            stat("cache/vk_pipelines.bin", &st) == 0 ? (unsigned long long)st.st_size >> 20 : 0ull, (plat_now_ns() - t0) / 1e9);
+    }
     pp.stage = 3;
     pp.frac = 1;
     LOG("[prep] before the start: %.1f s\n", (plat_now_ns() - pp.t0) / 1e9);
@@ -1838,9 +1898,14 @@ bool vk_prepare_begin(void) {
     const char *e = getenv("ODYSSEY_PREPARE");
     if (e && !atoi(e)) { pp.stage = 3; return false; }
     struct stat st;
-    char exe[1024], have[64] = "";
+    char exe[1024], have[160] = "";
     if (plat_exe_path(exe, sizeof exe) && stat(exe, &st) == 0)
         snprintf(pp.key, sizeof pp.key, "%lld %lld", (long long)st.st_size, (long long)st.st_mtime);
+    if (pp.key[0] && g_vk.dev) {  // (a new driver takes nothing the old one compiled)
+        extern char g_vk_driver_tag[64];
+        size_t n = strlen(pp.key);
+        snprintf(pp.key + n, sizeof pp.key - n, " %s %d", g_vk_driver_tag, g_vk.pbin);
+    }
     const char *pe = getenv("ODYSSEY_PRECOMPILE");
     pp.pre = (!pe || atoi(pe)) && pp.key[0];
     if (pp.pre) {
@@ -1963,6 +2028,10 @@ int ui_run(void) {
         while (SDL_WaitEventTimeout(&e, 16)) {
             if (e.type == SDL_EVENT_QUIT) {
                 LOG("window closed\n");
+                // (0.3.0) our exit straight away (GPU idle, caches saved, the process ended without teardown): exit()
+                // first ran the handlers SDL and the driver registered after ours while the game's threads still ran. A
+                // guess at GitHub #15 (Linux: /var fills up on quitting - core dumps?): no Linux run or log has shown it
+                quick_exit_handler();
                 exit(0);
             }
             extern bool input_user_blocked(const SDL_Event *e);

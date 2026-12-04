@@ -146,6 +146,12 @@ static void require_cpu(void) {}
 void plat_init(void) {
     log_to_file_without_terminal();
     require_cpu();
+    // No core dumps. GitHub #15: closing the game filled /var until it was full; a guess at the cause (no log): a crash
+    // at exit, with systemd-coredump storing a dump of a process this big. A crash still writes its report into the log.
+    {
+        struct rlimit no_core = {0, 0};
+        setrlimit(RLIMIT_CORE, &no_core);
+    }
     // Sound through PulseAudio first (also PipeWire's pulse server on current desktops and SteamOS), then PipeWire
     // directly, then ALSA: through SDL's PipeWire backend the effects and voices crackled for a player (GitHub #15,
     // fixed by SDL_AUDIODRIVER=pulseaudio). A driver the player sets wins.
@@ -208,6 +214,7 @@ const char *plat_symbol(uint64_t pc, uint64_t *offset) {
 uint64_t plat_private_bytes(void) { return 0; }
 uint64_t plat_guest_bytes(void) { return 0; }
 uint64_t plat_heap_bytes(void) { return 0; }
+uint64_t plat_guest_committed(void) { return 0; }
 void plat_heap_histogram(void) {}
 void plat_heap_check(const char *where) { (void)where; }
 
@@ -320,3 +327,8 @@ bool plat_remove_tree(const char *dir) { return nftw(dir, rm_entry, 16, FTW_DEPT
 // End the process at once, skipping the library teardown: as on Windows, the GPU driver's threads crashed in exit()
 // while the game's threads still submitted work.
 void plat_terminate(void) { _exit(0); }
+
+void plat_run_on_big_stack(void (*fn)(void *), void *arg, uint64_t reserve) { (void)reserve; fn(arg); }
+bool plat_stacks_committed(void) { return false; }
+
+bool plat_replace_file(const char *from, const char *to) { return rename(from, to) == 0; }

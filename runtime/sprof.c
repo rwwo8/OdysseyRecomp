@@ -26,9 +26,16 @@ void sprof_frame(uint64_t frame) { (void)frame; }
 #define NSLOT (1 << 16)
 typedef struct { uint64_t key; uint32_t tid; uint32_t n; } Slot;  // key: a guest function's address | 1ull << 63, or a host rip
 static Slot slots[NSLOT];
+// ODYSSEY_SPROF=hitch[:<from frame>] (tests): sampling from then on, and every frame over 50 ms gets the places its
+// threads were sampled at in that frame, in the log ([sprof] lines): a stall that comes now and then, caught when it does
+#define RING (1 << 18)
+static struct { uint32_t frame, tid; uint64_t key; } ring[RING];
+static volatile LONG64 ring_n;
+static volatile LONG cur_frame;
 static volatile LONG running;
 static uint64_t g_samples;
-static struct { uint32_t tid; uint64_t n, in_game; } threads[MAXT];
+static struct { uint32_t tid; uint64_t n, in_game, in_ours; } threads[MAXT];
+static bool hitch_only;
 static int nthreads;
 
 // the game code's functions by host address: binary search for the one a rip is in
@@ -99,6 +106,11 @@ static DWORD WINAPI sampler(LPVOID arg) {
             CloseHandle(snap);
         }
         for (int i = 0; i < n; i++) {
+            if (round > 300 && hitch_only) {  // (hitch mode, after a while: only the threads seen in the game code or ours)
+                int t = 0;
+                while (t < nthreads && threads[t].tid != ids[i]) t++;
+                if (t < nthreads && !threads[t].in_game && !threads[t].in_ours) continue;
+            }
             CONTEXT c = {.ContextFlags = CONTEXT_FULL};
             if (SuspendThread(hs[i]) == (DWORD)-1) continue;
             BOOL got = GetThreadContext(hs[i], &c);
@@ -123,10 +135,12 @@ static DWORD WINAPI sampler(LPVOID arg) {
             if (!got) continue;
             uint64_t k = key_of(rip & ~(uintptr_t)1) | (rip & 1 ? 1ull << 62 : 0);
             put(k, ids[i]);
+            LONG64 r = InterlockedIncrement64(&ring_n) - 1;
+            ring[r & (RING - 1)].frame = (uint32_t)cur_frame, ring[r & (RING - 1)].tid = ids[i], ring[r & (RING - 1)].key = k;
             int t = 0;
             while (t < nthreads && threads[t].tid != ids[i]) t++;
             if (t == nthreads && nthreads < MAXT) threads[nthreads].tid = ids[i], nthreads++;
-            if (t < nthreads) { threads[t].n++; if (k >> 63 && !(k >> 62 & 1)) threads[t].in_game++; }
+            if (t < nthreads) { threads[t].n++; if (k >> 63 && !(k >> 62 & 1)) threads[t].in_game++; if (!(k >> 62 & 1) && in_ours(rip)) threads[t].in_ours++; }
         }
         g_samples++;
         Sleep(1);
@@ -183,13 +197,52 @@ static void report(long from, long to) {
     LOG("[sprof] written %s (frames %ld-%ld)\n", path, from, to);
 }
 
+static void hitch_report(uint32_t frame, double ms) {
+    struct { uint32_t tid; uint64_t key; int n; } top[64];
+    int nt = 0, total = 0;
+    LONG64 end = ring_n;
+    for (LONG64 i = end - 1; i >= 0 && i > end - RING; i--) {
+        uint32_t f = ring[i & (RING - 1)].frame;
+        if (f < frame) break;
+        if (f != frame) continue;
+        uint64_t k = ring[i & (RING - 1)].key;
+        total++;
+        int j = 0;
+        while (j < nt && !(top[j].tid == ring[i & (RING - 1)].tid && top[j].key == k)) j++;
+        if (j == nt && nt < 64) top[nt].tid = ring[i & (RING - 1)].tid, top[nt].key = k, top[nt].n = 0, nt++;
+        if (j < nt) top[j].n++;
+    }
+    for (int a = 0; a < nt; a++)
+        for (int b = a + 1; b < nt; b++)
+            if (top[b].n > top[a].n) { __typeof__(top[0]) t = top[a]; top[a] = top[b]; top[b] = t; }
+    LOG("[sprof] frame %u: %.0f ms, %d samples:", frame, ms, total);
+    for (int a = 0; a < nt && a < 16 && top[a].n >= 3; a++) {
+        char w[300];
+        uint64_t k = top[a].key, off = 0;
+        const char *sym = k >> 63 ? loader_symbol_at(k & ~(3ull << 62), &off) : NULL;
+        if (sym) snprintf(w, sizeof w, "%s%s+%llx", k >> 62 & 1 ? "(waiting) " : "", sym, (unsigned long long)off);
+        else where(k, w, sizeof w);
+        LOG(" | %d tid %u %s", top[a].n, top[a].tid, w);
+    }
+    LOG("%c", 10);
+}
+
 void sprof_frame(uint64_t frame) {
     static long from = -2, to;
     static HANDLE th;
+    static bool hitch;
+    static uint64_t last_ns;
     if (from == -2) {
         from = -1;
         const char *e = getenv("ODYSSEY_SPROF");
-        if (e && sscanf(e, "%ld:%ld", &from, &to) != 2) from = -1;
+        if (e && !strncmp(e, "hitch", 5)) { hitch = hitch_only = true; from = e[5] == ':' ? atol(e + 6) : 1; to = -1; }
+        else if (e && sscanf(e, "%ld:%ld", &from, &to) != 2) from = -1;
+    }
+    if (hitch && th) {
+        uint64_t now = plat_now_ns();
+        if (last_ns && now - last_ns > 50000000ull) hitch_report((uint32_t)frame - 1, (now - last_ns) / 1e6);
+        last_ns = now;
+        InterlockedExchange(&cur_frame, (LONG)frame);
     }
     if (from < 0) return;
     if ((long)frame == from) {

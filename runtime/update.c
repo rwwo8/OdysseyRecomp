@@ -70,7 +70,9 @@ static int version_cmp(const char *a, const char *b) {
         if (*a == '.') a++;
         if (*b == '.') b++;
     }
-    return 0;
+    // a test build ("0.3.0-test1") comes before its release ("0.3.0"), so its players are offered the release
+    bool pa = *a == '-', pb = *b == '-';
+    return pa == pb ? 0 : pa ? -1 : 1;
 }
 
 // the system's own curl / tar (Windows: System32's, Windows 10 1803 and later; Linux: on the PATH)
@@ -146,7 +148,7 @@ static void *check_thread(void *a) {
     } else {
         const char *argv[] = {sys_tool("curl"), "-s", "-L", "-m", "15", "-H", "Accept: application/vnd.github+json", "-o",
                               "update/latest.json", RELEASES_API, NULL};
-        if (!run_wait(argv, "update/check.log", 20)) { atomic_store(&g_state, UPDATE_NONE); return NULL; }
+        if (!run_wait(argv, "update/check.txt", 20)) { atomic_store(&g_state, UPDATE_NONE); return NULL; }
         char *j = read_file("update/latest.json");
         remove("update/latest.json");
         if (!j) { atomic_store(&g_state, UPDATE_NONE); return NULL; }
@@ -218,14 +220,14 @@ static void *install_thread(void *a) {
     atomic_store(&g_frac, 0.05f);
     LOG("[update] downloading %s\n", g_url);
     const char *dl[] = {sys_tool("curl"), "-s", "-L", "--fail", "-m", "1800", "-o", ARCHIVE, g_url, NULL};
-    if (!run_wait(dl, "update/download.log", 1860)) { fail("The download didn't finish (no connection?)"); return NULL; }
+    if (!run_wait(dl, "update/download.txt", 1860)) { fail("The download didn't finish (no connection?)"); return NULL; }
     struct stat st;
     if (stat(ARCHIVE, &st) != 0 || st.st_size < (1 << 20)) { fail("The download is incomplete"); return NULL; }
     atomic_store(&g_frac, 0.8f);
     plat_remove_tree("update/new");
     MKDIR("update/new");
     const char *ux[] = {sys_tool("tar"), "-xf", ARCHIVE, "-C", "update/new", NULL};
-    if (!run_wait(ux, "update/unpack.log", 600)) { fail("The download couldn't be unpacked"); return NULL; }
+    if (!run_wait(ux, "update/unpack.txt", 600)) { fail("The download couldn't be unpacked"); return NULL; }
     if (stat(PROGRAM_IN_ARCHIVE, &st) != 0) { fail("The download holds no program"); return NULL; }
     atomic_store(&g_frac, 0.95f);
     // the hand-over: wait for this process to end, copy the new files over (only what the release has), start it
@@ -234,9 +236,9 @@ static void *install_thread(void *a) {
 #ifdef _WIN32
     FILE *f = fopen("update/apply.cmd", "w");
     if (!f) { fail("update/apply.cmd couldn't be written"); return NULL; }
-    fprintf(f, "@echo off\r\n:wait\r\ntasklist /FI \"PID eq %lu\" 2>nul | find \"%lu\" >nul && (ping -n 2 127.0.0.1 >nul & goto wait)\r\n",
+    fprintf(f, "@echo off\r\nchcp 65001 >nul\r\n:wait\r\ntasklist /FI \"PID eq %lu\" 2>nul | find \"%lu\" >nul && (ping -n 2 127.0.0.1 >nul & goto wait)\r\n",
             GetCurrentProcessId(), GetCurrentProcessId());
-    fprintf(f, "robocopy \"%s\\update\\new\\Odyssey Recomp\" \"%s\" /E /R:5 /W:1 /NFL /NDL /NJH /NJS /NP >\"%s\\update\\apply.log\"\r\n",
+    fprintf(f, "robocopy \"%s\\update\\new\\Odyssey Recomp\" \"%s\" /E /R:5 /W:1 /NFL /NDL /NJH /NJS /NP >\"%s\\update\\apply.txt\"\r\n",
             root, dir, root);
     fprintf(f, "start \"\" \"%s\"\r\n", exe);
     fprintf(f, "rmdir /s /q \"%s\\update\\new\" & del \"%s\\update\\new.zip\"\r\n", root, root);
@@ -244,7 +246,7 @@ static void *install_thread(void *a) {
     FILE *f = fopen("update/apply.sh", "w");
     if (!f) { fail("update/apply.sh couldn't be written"); return NULL; }
     fprintf(f, "#!/bin/sh\nwhile kill -0 %d 2>/dev/null; do sleep 1; done\n", (int)getpid());
-    fprintf(f, "cp -a \"%s/update/new/Odyssey Recomp/.\" \"%s/\" > \"%s/update/apply.log\" 2>&1\n", root, dir, root);
+    fprintf(f, "cp -a \"%s/update/new/Odyssey Recomp/.\" \"%s/\" > \"%s/update/apply.txt\" 2>&1\n", root, dir, root);
     fprintf(f, "rm -rf \"%s/update/new\" \"%s/%s\"\nexec \"%s/OdysseyRecomp.sh\"\n", root, root, ARCHIVE, dir);
 #endif
     fclose(f);

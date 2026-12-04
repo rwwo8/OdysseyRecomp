@@ -28,6 +28,7 @@
 #include "launcher.h"
 #include "menu.h"
 
+extern "C" void input_menu_event(const SDL_Event *e);  // runtime/hle/input.c
 extern "C" {
 #include "../game_logo.h"
 #include "../gamelib.h"
@@ -668,6 +669,7 @@ int launcher_run(const char *root) {
                 menu_launcher_mode(false);
                 return LAUNCH_QUIT;
             }
+            if (!no_user) input_menu_event(&e);  // (the controllers opened: GitHub #27)
             if (!no_user && !g_starting.load()) menu_handle_event(&e);
         }
         menu_apply_window_requests(w);

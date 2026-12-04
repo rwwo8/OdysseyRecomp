@@ -34,6 +34,39 @@ static SDL_Gamepad *pad;
 static SDL_Gamepad *pad2;
 static _Atomic int64_t sampling;
 
+// Started by Steam with Steam Input on (GitHub #35): Steam hides the real controllers it reads from the game
+// (SDL_GAMECONTROLLER_IGNORE_DEVICES, "0xVVVV/0xPPPP,...") and hands it a virtual pad (28de:11ff) with no gyro or
+// accelerometer, so motion never arrived. The list is lifted before SDL starts (input_steam_reveal): buttons and sticks
+// still come only from Steam's pad (its layout, its remapping; the hidden controllers are never player 1 or 2), the
+// motion sensors from the real controller it hides. ODYSSEY_STEAM_GYRO=0: as before.
+static uint32_t steam_hidden[128];  // (vendor << 16 | product)
+static int nsteam_hidden;
+void input_steam_reveal(void) {
+    const char *l = getenv("SDL_GAMECONTROLLER_IGNORE_DEVICES");
+    if (!l || !*l || (getenv("ODYSSEY_STEAM_GYRO") && !strcmp(getenv("ODYSSEY_STEAM_GYRO"), "0"))) return;
+    for (const char *p = l; *p && nsteam_hidden < 128;) {
+        unsigned v, d;
+        if (sscanf(p, "%x/%x", &v, &d) == 2) steam_hidden[nsteam_hidden++] = (v & 0xFFFF) << 16 | (d & 0xFFFF);
+        p = strchr(p, ',');
+        if (!p) break;
+        p++;
+    }
+    if (!nsteam_hidden) return;
+    SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES, "", SDL_HINT_OVERRIDE);
+    LOG("[input] started by Steam: %d controller(s) hidden by Steam Input read for motion only\n", nsteam_hidden);
+}
+bool input_steam_hides(SDL_JoystickID id) {  // (menu.mm: their buttons go nowhere)
+    // (by its GUID: SDL gives the real controller's vendor and product for Steam's virtual pad - that one is the player's)
+    Uint16 v = 0, d = 0;
+    if (!nsteam_hidden) return false;
+    SDL_GetJoystickGUIDInfo(SDL_GetGamepadGUIDForID(id), &v, &d, NULL, NULL);
+    if (v == 0x28de && d == 0x11ff) return false;
+    uint32_t vp = (uint32_t)v << 16 | d;
+    for (int i = 0; i < nsteam_hidden; i++)
+        if (steam_hidden[i] == vp) return true;
+    return false;
+}
+
 // Host keys / buttons held by a test script (ODYSSEY_HOST_INPUT, input_frame): they go through the bindings
 static uint8_t test_keys[SDL_SCANCODE_COUNT];
 static _Atomic uint32_t test_pad;
@@ -172,14 +205,28 @@ int input_pad_family(void) {
     return env >= 0 ? env : pad_family;
 }
 
+// (0.3.0) The launcher and the setup page: the controllers opened there too, and one connected later. SDL sends a
+// controller's buttons only once it is open, and only the game opened them: on the launcher's first screen no
+// controller did anything (GitHub #27, an 8BitDo Pro 3). Keys and the mouse go on to the menus as before.
+void input_handle_event(const SDL_Event *e);
+void input_menu_event(const SDL_Event *e) {
+    if (e->type == SDL_EVENT_GAMEPAD_ADDED || e->type == SDL_EVENT_GAMEPAD_REMOVED) input_handle_event(e);
+    else {
+        static bool once;
+        if (!once) { once = true; SDL_Event none = {.type = SDL_EVENT_FIRST}; input_handle_event(&none); }  // (the scan)
+    }
+}
+
 void input_handle_event(const SDL_Event *e) {
     static bool scanned;  // pads present at startup: their ADDED event may have gone to the start screen's loop
     if (!scanned) {
         scanned = true;
-        int n = 0;
+        int n = 0, m = 0;
         SDL_JoystickID *ids = SDL_GetGamepads(&n);
-        if (n > 0 && !pad) { pad = SDL_OpenGamepad(ids[0]); LOG("[input] gamepad: %s\n", SDL_GetGamepadName(pad)); note_family(); }
-        if (n > 1 && !pad2) { pad2 = SDL_OpenGamepad(ids[1]); LOG("[input] player 2 gamepad: %s\n", SDL_GetGamepadName(pad2)); }
+        for (int i = 0; i < n; i++)  // (not the controllers Steam hides: motion only)
+            if (!input_steam_hides(ids[i])) ids[m++] = ids[i];
+        if (m > 0 && !pad) { pad = SDL_OpenGamepad(ids[0]); LOG("[input] gamepad: %s\n", SDL_GetGamepadName(pad)); note_family(); }
+        if (m > 1 && !pad2) { pad2 = SDL_OpenGamepad(ids[1]); LOG("[input] player 2 gamepad: %s\n", SDL_GetGamepadName(pad2)); }
         SDL_free(ids);
     }
     switch (e->type) {
@@ -206,6 +253,7 @@ void input_handle_event(const SDL_Event *e) {
         mouse_want = false;
         break;
     case SDL_EVENT_GAMEPAD_ADDED:
+        if (input_steam_hides(e->gdevice.which)) break;
         if (!pad) { pad = SDL_OpenGamepad(e->gdevice.which); LOG("[input] gamepad: %s\n", SDL_GetGamepadName(pad)); note_family(); }
         else if (!pad2 && SDL_GetGamepadID(pad) != e->gdevice.which) {
             pad2 = SDL_OpenGamepad(e->gdevice.which);
@@ -752,7 +800,32 @@ bool dsu_motion(float acc[3], float gyro[3]);
 static void motion_sensors_on(void) {  // (motion_lock)
     dsu_start();
     SDL_Gamepad *p = pad;
-    if (p == motion_pad) return;
+    static SDL_Gamepad *motion_for, *steam_real;  // (the player's pad these sensors are for; a controller Steam hides)
+    static uint64_t looked;
+    bool lost = steam_real && !SDL_GamepadConnected(steam_real);
+    bool look = p && nsteam_hidden && !SDL_GamepadHasSensor(p, SDL_SENSOR_GYRO) && (!steam_real || lost) &&
+                (p != motion_for || plat_now_ns() - looked > 2000000000ull);  // (it may come later than Steam's pad)
+    if (p == motion_for && !lost && !look) return;
+    motion_for = p;
+    if (lost) SDL_CloseGamepad(steam_real), steam_real = NULL;
+    if (look) {
+        looked = plat_now_ns();
+        uint32_t want = (uint32_t)SDL_GetGamepadVendor(p) << 16 | SDL_GetGamepadProduct(p);  // (the one behind this pad, when SDL knows)
+        int n = 0;
+        SDL_JoystickID *ids = SDL_GetGamepads(&n);
+        for (int pass = 0; pass < 2 && !steam_real; pass++)
+            for (int i = 0; i < n && !steam_real; i++) {
+                if (!input_steam_hides(ids[i])) continue;
+                if (!pass && ((uint32_t)SDL_GetGamepadVendorForID(ids[i]) << 16 | SDL_GetGamepadProductForID(ids[i])) != want) continue;
+                SDL_Gamepad *g = SDL_OpenGamepad(ids[i]);
+                if (g && SDL_GamepadHasSensor(g, SDL_SENSOR_GYRO)) steam_real = g;
+                else if (g) SDL_CloseGamepad(g);
+            }
+        SDL_free(ids);
+        if (steam_real) LOG("[input] motion from %s (hidden by Steam Input)\n", SDL_GetGamepadName(steam_real));
+        else if (motion_pad == p) return;  // (none yet: as it was)
+    }
+    if (steam_real && p && !SDL_GamepadHasSensor(p, SDL_SENSOR_GYRO)) p = steam_real;
     motion_pad = p;
     motion_gyro = p && SDL_GamepadHasSensor(p, SDL_SENSOR_GYRO) && SDL_SetGamepadSensorEnabled(p, SDL_SENSOR_GYRO, true);
     motion_acc = p && SDL_GamepadHasSensor(p, SDL_SENSOR_ACCEL) && SDL_SetGamepadSensorEnabled(p, SDL_SENSOR_ACCEL, true);

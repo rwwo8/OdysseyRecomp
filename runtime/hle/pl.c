@@ -12,6 +12,7 @@
 #include <strings.h>
 
 #include "../hle.h"
+#include "../paths.h"
 
 typedef struct { uint64_t addr, size; } Font;
 static Font fonts[2];  // [0] Standard (every type), [1] NintendoExt when a dump provides it
@@ -118,9 +119,22 @@ static void load_fonts(void) {
                          // Linux: DejaVu Sans (Debian / Ubuntu, Arch, Fedora). Not Noto Sans CJK: CFF outlines,
                          // which the game's font engine crashes on (it wants TrueType)
                          "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf",
-                         "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf"};
+                         "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+                         // Liberation Sans (Fedora, openSUSE, Debian), Noto Sans in TrueType (not the CJK ones)
+                         "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+                         "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf",
+                         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                         "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
+                         "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+                         "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                         "/usr/share/fonts/noto/NotoSans-Regular.ttf"};
     for (size_t i = 0; i < sizeof std / sizeof *std && !fonts[0].addr; i++)
         if (std[i]) load_one(std[i], &fonts[0]);
+    // Last: the Roboto every release ships for its own menus (a Fedora 45 install had none of the above: the game
+    // stopped at boot, GitHub #33)
+    char roboto[1024];
+    if (!fonts[0].addr && rt_resource("Roboto-Medium.ttf", "third_party/imgui/misc/fonts/Roboto-Medium.ttf", roboto, sizeof roboto))
+        load_one(roboto, &fonts[0]);
     if (!fonts[0].addr) FATAL("no usable system font substitute\n");
     if (!load_one("fonts/nintendo_ext_003.bfttf", &fonts[1])) load_one("fonts/nintendo_ext_003.ttf", &fonts[1]);
 }

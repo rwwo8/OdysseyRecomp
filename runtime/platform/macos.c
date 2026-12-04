@@ -1,4 +1,5 @@
 // macOS host layer (runtime/platform.h).
+#include <sys/resource.h>
 #include <crt_externs.h>
 #include <dlfcn.h>
 #include <execinfo.h>
@@ -195,3 +196,8 @@ static int rm_entry(const char *path, const struct stat *sb, int flag, struct FT
     return remove(path);
 }
 bool plat_remove_tree(const char *dir) { return nftw(dir, rm_entry, 16, FTW_DEPTH | FTW_PHYS) == 0; }
+
+void plat_run_on_big_stack(void (*fn)(void *), void *arg, uint64_t reserve) { (void)reserve; fn(arg); }
+bool plat_stacks_committed(void) { return false; }
+
+bool plat_replace_file(const char *from, const char *to) { return rename(from, to) == 0; }

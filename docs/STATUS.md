@@ -1,9 +1,17 @@
-# Status (update 55 / 0.2.6, 2026-11-16)
+# Status (update 59 / 0.3.0, 2026-12-04)
 
 Current state only. The investigations behind each item are in `docs/notes/`.
 
 The project builds on MIT-licensed recompilation projects (LICENSE). The whole game has been played
 through on it at 60 fps.
+
+## 0.3.0 (2026-12-04)
+
+- Shaders: no shader hitch in play in a walk through all 14 kingdoms (NVIDIA); the path without pipeline libraries
+  (AMD / Intel), cold: 13 pipelines built in play in Lake, 2 in Sand, off the render thread (those draws skipped meanwhile). A new game's
+  opening: no compute-shader freezes. `notes/update-0.3.0-2026-11-28.md`.
+- A random boot crash (hid's shared memory mapped over the host's heap) fixed; memory at the title 8-9.6 GB.
+- Not tried here: AMD / Intel / Steam Deck hardware, Steam Input's gyro, Linux sound.
 
 ## Working (checked here)
 

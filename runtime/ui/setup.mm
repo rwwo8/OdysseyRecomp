@@ -32,6 +32,7 @@
 #include "setup.h"
 #include "launcher.h"
 
+extern "C" void input_menu_event(const SDL_Event *e);  // runtime/hle/input.c
 extern "C" {
 #include "../gamebuild.h"
 #include "../gamelib.h"
@@ -515,6 +516,7 @@ bool setup_run_mode(const char *root, int mode) {
                 menu_setup_mode(false);
                 return false;
             }
+            input_menu_event(&e);  // (the controllers opened: GitHub #27)
             menu_handle_event(&e);
         }
         menu_apply_window_requests(w);

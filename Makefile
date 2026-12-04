@@ -209,9 +209,9 @@ runtime-objs: $(RT_OBJ) $(BACKEND_OBJ) $(UI_OBJ)
 # The icon: docs/icon (our own drawing), or local/icon when a player put their own there (never versioned:
 # .gitignore /local/)
 ICON_DIR := $(if $(wildcard local/icon/icon.ico),local/icon,docs/icon)
-$(B)/rt/platform/windows_rc.o: runtime/platform/windows.rc $(ICON_DIR)/icon.ico
+$(B)/rt/platform/windows_rc.o: runtime/platform/windows.rc $(ICON_DIR)/icon.ico runtime/platform/windows.manifest
 	@mkdir -p $(dir $@)
-	$(WINDRES) -I $(ICON_DIR) -O coff $< -o $@
+	$(WINDRES) -I $(ICON_DIR) -I runtime/platform -O coff $< -o $@
 
 # Windows: the DLLs the exe loads (MSYS2 UCRT64's SDL3, FFmpeg, shaderc and what they pull in) copied next to it, so
 # OdysseyRecomp.exe starts from Explorer or a shortcut without MSYS2 on the PATH. vulkan-1.dll is the system's.
@@ -293,6 +293,7 @@ dist:
 	    "$(DIST)/gamelib-src/"
 	cp runtime/nvn/vulkan/known_programs.txt third_party/imgui/misc/fonts/Roboto-Medium.ttf README.md LICENSE recomplauncher.json "$(DIST)/"
 	[ ! -f runtime/nvn/vulkan/known_pipes.bin ] || cp runtime/nvn/vulkan/known_pipes.bin "$(DIST)/"  # (pipelines built ahead: exec.c)
+	[ ! -f runtime/nvn/vulkan/known_demos.bin ] || cp runtime/nvn/vulkan/known_demos.bin "$(DIST)/"  # (each cutscene's shaders: exec.c vk_demo_start)
 	tools/dist_licenses.sh "$(DIST)"  # (every shipped component's licence and source: licenses/README.txt)
 	PATH="$(CURDIR)/build/deps-win/bin:$$PATH" ldd $(WIN_B)/OdysseyRecomp.exe | awk '(/ucrt64/ || /deps-win/) && !/vulkan-1/ {print $$3}' | \
 	    sort -u | xargs -I{} cp -u {} "$(DIST)/"
