@@ -117,7 +117,6 @@ A new stage tour added 603 pipelines and 185 programs. Cold, Sand + Lost + Woode
 
 ## Before the release (2026-12-04)
 
-- **Compiler:** clang / lld 23.1.5 (MSYS2). A clean build of the program and the game code: no warnings.
 - **A random crash in the first seconds** (likely the many "closed with code -1073740791" reports after 5-50 s, #1, #2,
   #6, #13, #20): a walk through the kingdoms crashed at boot in `nn::hid::GetTouchScreenState`, reading the touch
   screen's lifo at 0x7092c04400 (its ring size read as 0x9e819e10). The SDK maps hid's shared memory at a random free
