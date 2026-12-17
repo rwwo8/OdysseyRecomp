@@ -311,6 +311,10 @@ void odyssey_boot(void) {
     g_init = dispatch_lookup(init);
     hle_override(control, stage_scene_control, "StageScene::control (hooks)");
     hle_override(init, stage_scene_init, "StageScene::init (hooks)");
+    extern void odyssey_hud_hooks(void);
+    odyssey_hud_hooks();
+    extern void odyssey_demo_hooks(void);
+    odyssey_demo_hooks();
     if (getenv("ODYSSEY_LOG_ARCHIVES")) {
         uint64_t al = loader_find_symbol("_ZN2al13ArchiveHolder22addNewLoadRequestEntryERKN4sead14SafeStringBaseIcEEPNS1_4HeapEPNS1_10FileDeviceE");
         if (al) g_add_load = dispatch_lookup(al), hle_override(al, add_load_entry, "ArchiveHolder::addNewLoadRequestEntry (log)");

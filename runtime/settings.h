@@ -5,7 +5,7 @@
 enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25 = 11, RES_Q50 = 12,
        // fixed sizes between the multiples (update 43): 720p, 900p (the Switch's own), 1440p, 5K
        RES_720 = 13, RES_900 = 14, RES_1440 = 15, RES_5K = 16,
-       RES_540 = 17 /* 0.2.9: weak integrated GPUs (a store report: "let me downscale") */ };
+       RES_540 = 17, RES_1260, RES_1620, RES_1800 };
 // The menu offers fixed sizes only (update 43: Match display and Dynamic removed, the player's wish); an older ini's
 // match / dynamic / percentages are read as 1440p / 1440p / 1080p-720p. output_scale.c still knows them all.
 #define RES_DEFAULT RES_1440
@@ -15,7 +15,12 @@ enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /
 #else
 #define UPSCALE_SHARP UPSCALE_FSR1
 #endif
-enum { AA_OFF = 0, AA_SMAA = 1 };
+enum { AA_OFF, AA_SMAA, AA_FXAA, AA_SMAA_LOW, AA_SMAA_ULTRA, AA_COUNT };
+// Menu, ini parser and out-of-memory fallback must agree on the next lower size.
+enum { RES_COUNT = 11 };
+typedef struct { int mode, height; const char *key, *label; } Resolution;
+extern const Resolution g_resolutions[RES_COUNT];
+int settings_resolution_index(int mode);
 // The image in a window of another shape: 16:9 with bars, or (Vulkan) filling a wider window with more of the scene
 // at the sides (runtime/hle/odyssey_wide.c)
 enum { ASPECT_16_9 = 0, ASPECT_FILL = 1 };
@@ -53,6 +58,10 @@ typedef struct {
     int button_icons;    // ICONS_*: the game's own button pictures (runtime/nvn/glyphs.c)
     float brightness;    // 1 = as the game: a power curve on the gamma-encoded image (vulkan/exec.c "grade.frag")
     float saturation;    // 1 = as the game, 0 = grey
+    float contrast;      // 1 = unchanged
+    int warmth, shadows, highlights;  // -100..100, neutral at 0
+    int texture_detail;  // -2..2, each step selects a quarter mip level more detail
+    int shadow_scale;    // Vulkan depth-only shadow targets, 1x / 2x / 4x on each axis
     bool mouse_camera;   // the mouse turns the camera once captured (runtime/hle/input.c)
     int mouse_sens;      // percent
     bool dsu;            // motion from a DSU (cemuhook) server: runtime/hle/dsu.c

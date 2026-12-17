@@ -43,6 +43,11 @@ void plat_sleep_until_ns(uint64_t t);      // precise wait for plat_now_ns() >= 
 void plat_thread_realtime(uint64_t period_ns);  // periodic timing thread (vsync): don't coalesce its timers
 
 // ---- process
+#ifdef _WIN32
+int plat_available_cpus(int logical);
+#else
+static inline int plat_available_cpus(int logical) { return logical; }
+#endif
 void plat_init(void);                                // first thing in main()
 bool plat_exe_path(char *buf, size_t size);
 bool plat_is_steam_deck(void);  // Valve's handheld (its settings: settings.c)

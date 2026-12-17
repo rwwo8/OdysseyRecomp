@@ -240,7 +240,9 @@ void sprof_frame(uint64_t frame) {
     }
     if (hitch && th) {
         uint64_t now = plat_now_ns();
-        if (last_ns && now - last_ns > 50000000ull) hitch_report((uint32_t)frame - 1, (now - last_ns) / 1e6);
+        static uint64_t th;  // (ODYSSEY_HITCH_MS, as the hitch lines)
+        if (!th) { const char *e = getenv("ODYSSEY_HITCH_MS"); th = (e && atoi(e) > 0 ? (uint64_t)atoi(e) : 50) * 1000000ull; }
+        if (last_ns && now - last_ns > th) hitch_report((uint32_t)frame - 1, (now - last_ns) / 1e6);
         last_ns = now;
         InterlockedExchange(&cur_frame, (LONG)frame);
     }

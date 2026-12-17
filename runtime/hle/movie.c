@@ -22,6 +22,11 @@
 #include "../settings.h"
 
 #define MOVIE_EOS 4u
+// (0.3.1) The extractor's "end of stream" result. MovieDecoderPlayer::InputReadThreadFunction (70004b4a68) and
+// ReadInputDataFromExtractorSendToDecoder (70004b5650) loop a looping movie (+0x2f2) on exactly this code: SeekTo(0)
+// and read on, no EOS to the decoder. Any other error sends EOS - and we answered 1: the tutorial videos (2 s,
+// looping) drained their decoder after one pass and froze on their last frame while the game kept looping them.
+#define MOVIE_END_OF_STREAM 0x2000
 
 // ------------------------------------------------------------------ MediaData (8-byte handle)
 typedef struct { char *key; char *sval; int64_t ival; bool is_str; } MdEntry;
@@ -253,11 +258,13 @@ static void ex_set_data_source(Cpu *c) {
     char host[1024];
     snprintf(host, sizeof host, "%s/%s", g_romfs_dir, rel ? rel : "");
     LOG("[movie] open %s -> %s\n", path ? path : "(null)", host);
+    int64_t t_open = av_gettime_relative();
     if (avformat_open_input(&e->fmt, host, NULL, NULL) < 0 || avformat_find_stream_info(e->fmt, NULL) < 0) {
         LOG("[movie] cannot open %s\n", host);
         c->x[0] = 1;
         return;
     }
+    LOG("[movie] opened in %.1f ms\n", (av_gettime_relative() - t_open) / 1000.0);
     e->pkt = av_packet_alloc();
     e->ntracks = 0;
     // the opening at launch can always be skipped, vanilla and randomizer (with no save yet the game forces it)
@@ -311,7 +318,7 @@ static void ex_select_track(Cpu *c) {
 static void ex_get_sample_track(Cpu *c) {
     Extractor *e = self_state(c);
     ex_fill(e);
-    if (!e->have_pkt) { c->x[0] = 1; return; }
+    if (!e->have_pkt) { c->x[0] = e->eof ? MOVIE_END_OF_STREAM : 1; return; }
     uint64_t t = 0;
     for (int i = 0; i < e->ntracks; i++) if (e->map[i] == e->pkt->stream_index) t = (uint64_t)i;
     *(uint64_t *)(uintptr_t)c->x[1] = t;
@@ -322,7 +329,7 @@ static void ex_read(Cpu *c) {
     Extractor *e = self_state(c);
     MBuffer b = buf_load(c->x[1]);
     ex_fill(e);
-    if (!e->have_pkt) { c->x[0] = 1; return; }
+    if (!e->have_pkt) { c->x[0] = e->eof ? MOVIE_END_OF_STREAM : 1; return; }
     uint32_t n = (uint32_t)e->pkt->size;
     if (n > b.capacity) { LOG("[movie] packet %u > buffer %llu\n", n, b.capacity); n = (uint32_t)b.capacity; }
     memcpy((void *)(uintptr_t)b.base, e->pkt->data, n);
@@ -454,6 +461,7 @@ typedef struct {
     int64_t pending_time[NPENDING];
     int npending;
     bool eos_pending;
+    bool drained;  // (an end of stream sent to FFmpeg: flushed before more data)
     int64_t eos_time;
     bool stopped;  // Stop / destroyed: no more events (see dec_stop)
     pthread_mutex_t lock;
@@ -499,6 +507,7 @@ static void dec_configure(Cpu *c) {
     MediaData *m = md(c->x[1]);
     AVCodecParameters *p = m->codecpar;
     if (!p) { LOG("[movie] Configure without codec parameters\n"); c->x[0] = 1; return; }
+    int64_t t_cfg = av_gettime_relative();
     const AVCodec *codec = avcodec_find_decoder(p->codec_id);
     d->ctx = avcodec_alloc_context3(codec);
     avcodec_parameters_to_context(d->ctx, p);
@@ -516,7 +525,8 @@ static void dec_configure(Cpu *c) {
     d->out_cap = d->video ? (uint32_t)(d->stride * ((d->height + 15) & ~15) * 3 / 2) : 64 << 10;
     for (int i = 0; i < NIN; i++) d->in_mem[i] = buf_get(d->in_cap);
     for (int i = 0; i < NOUT; i++) d->out_mem[i] = buf_get(d->out_cap);
-    LOG("[movie] decoder %s configured: %dx%d %d Hz %d ch\n", codec->name, d->width, d->height, d->sample_rate, d->channels);
+    LOG("[movie] decoder %s configured: %dx%d %d Hz %d ch (%.1f ms)\n", codec->name, d->width, d->height, d->sample_rate, d->channels,
+        (av_gettime_relative() - t_cfg) / 1000.0);
     c->x[0] = 0;
 }
 
@@ -686,13 +696,16 @@ static void dec_send_input(Cpu *c) {
     uint32_t flags = (uint32_t)c->x[5];
     pthread_mutex_lock(&d->lock);
     if (size > 0 && idx >= 0 && idx < NIN) {
+        // (0.3.1) data after an end of stream (the game playing the movie again): a drained decoder takes no more
+        // packets until it is flushed
+        if (d->drained) { avcodec_flush_buffers(d->ctx); d->drained = false; }
         av_packet_unref(d->pkt);
         d->pkt->data = d->in_mem[idx] + off;
         d->pkt->size = size;
         d->pkt->pts = time;
         avcodec_send_packet(d->ctx, d->pkt);
     }
-    if (flags & MOVIE_EOS) avcodec_send_packet(d->ctx, NULL);
+    if (flags & MOVIE_EOS) { avcodec_send_packet(d->ctx, NULL); d->drained = true; }
     bool produced = false;
     while (avcodec_receive_frame(d->ctx, d->frame) == 0) {
         int64_t t = d->frame->pts != AV_NOPTS_VALUE ? d->frame->pts : time;
@@ -769,6 +782,13 @@ static void dec_get_output_buffer(Cpu *c) {
         }
         b.size = d->out_size[i] ? (int32_t)need : 0;
         buf_store(c->x[2], &b);
+        static int logm = -1;  // ODYSSEY_LOG_MOVIE=1: each frame handed to the game (its presented frame, the clock)
+        if (logm < 0) logm = getenv("ODYSSEY_LOG_MOVIE") != NULL;
+        if (logm) {
+            extern uint64_t renderer_present_count(void);
+            LOG("[movie] frame out at present %llu, %.1f ms\n", (unsigned long long)renderer_present_count(),
+                av_gettime_relative() / 1000.0);
+        }
         c->x[0] = 0;
         return;
     }

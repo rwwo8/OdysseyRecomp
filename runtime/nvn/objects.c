@@ -139,9 +139,15 @@ uint64_t renderer_fence_seq(void);
 void renderer_wait_seq(uint64_t seq);
 NVN(nvnQueueFenceSync) {
     NvnSync *s = sync_of(A(1));
+    { extern uint64_t renderer_present_count(void); s->fenced_at = renderer_present_count(); }
     if (rq_enabled()) { s->signaled = 0; s->ticket = rq_push(RQ_FENCE, s, 0); return; }  // (its submission: known there)
     s->signaled = 1;
     s->seq = renderer_fence_seq();
+}
+void nvn_sync_list_fence(uint64_t guest) {
+    NvnSync *s = sync_of(guest);
+    extern uint64_t renderer_present_count(void);
+    if (s) s->ticket = 0, s->fenced_at = renderer_present_count();
 }
 void nvn_sync_set_seq(uint64_t guest, uint64_t seq) { NvnSync *s = sync_of(guest); s->signaled = 1; s->seq = seq; }
 NVN(nvnQueueWaitSync) { RET(1); }
@@ -155,10 +161,26 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     static int flush = -1;
     static uint64_t n;
     if (flush < 0) flush = getenv("ODYSSEY_SYNC_FLUSH") ? 1 : 0;
-    if (getenv("ODYSSEY_LOG_SYNC") && n++ % 60 == 0) LOG("[nvn] SyncWait #%llu (lr %llx)\n", (unsigned long long)n, c->x[30]);
+    if (getenv("ODYSSEY_LOG_SYNC") && n++ % 240 < 6) {  // (which wait, and how old its fence is)
+        extern uint64_t renderer_present_count(void), vk_completed_seq(void);
+        NvnSync *ls = sync_of(A(0));
+        LOG("[nvn] SyncWait #%llu (lr %llx) sync %llx timeout %lld: fenced %lld presents ago, ticket %llu, seq %llu, done %llu\n",
+            (unsigned long long)n, c->x[30], (unsigned long long)A(0), (long long)A(1),
+            (long long)(renderer_present_count() - ls->fenced_at), (unsigned long long)ls->ticket, (unsigned long long)ls->seq,
+            (unsigned long long)vk_completed_seq());
+    }
     static int whole = -1;  // ODYSSEY_SYNC_ALL=1: old behaviour, wait for all submitted work
     if (whole < 0) whole = getenv("ODYSSEY_SYNC_ALL") ? 1 : 0;
-    rq_drain();  // (the render thread first: the fence's lists, or a command list's fence, may still be queued)
+    // The render thread first: up to this fence's own item when the queue fenced it (nvnQueueFenceSync), everything
+    // queued otherwise (a command list's fence: the list may still be queued). Draining everything made the game wait
+    // each frame for the translation of the lists it had just submitted - the game thread and the render thread took
+    // turns instead of overlapping (4 slow cores: 44 fps in the Sand Kingdom). ODYSSEY_SYNC_DRAIN=1: drain everything.
+    static int drain_all = -1;
+    if (drain_all < 0) drain_all = getenv("ODYSSEY_SYNC_DRAIN") ? 1 : 0;
+    NvnSync *sy = sync_of(A(0));
+    uint64_t tk = sy->ticket;
+    if (tk && !drain_all && !flush && !whole) rq_wait(tk);
+    else rq_drain();
     if (flush) renderer_flush();
     else if (whole) renderer_sync();
     else renderer_wait_seq(sync_of(A(0))->seq);  // only the submission that holds this fence
@@ -573,6 +595,7 @@ NVN(nvnTextureInitialize) {
     }
     NvnTexture *t = tex_by_desc(texture_from_builder(A(1)));
     t->guest_obj = A(0);
+    { extern uint64_t renderer_present_count(void); t->init_present = renderer_present_count(); }
     if (t->flags & 2)
         LOG("[nvn] video texture %p: %ux%u fmt %#x flags %#x target %u addr %llx stride %llu\n", t, t->width, t->height,
             t->format, t->flags, t->target, t->addr, t->stride);

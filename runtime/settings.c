@@ -1,6 +1,7 @@
 #include "settings.h"
 
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -28,6 +29,8 @@ Settings g_settings = {
     .aniso = 16,
     .sharpen = SHARPEN_AUTO,
     .brightness = 1.0f,
+    .contrast = 1.0f,
+    .shadow_scale = 1,
     .mouse_camera = true,
     .mouse_sens = 100,
     .frame_rate = 60,
@@ -100,6 +103,37 @@ void settings_set_mod_off(const char *id, bool off) {
     g_mod_off[g_nmod_off++] = strdup(id);
 }
 
+const Resolution g_resolutions[RES_COUNT] = {
+    {RES_540, 540, "540p", "540p (weak GPUs)"}, {RES_720, 720, "720p", "720p (handhelds)"},
+    {1, 1080, "1080p", "1080p"}, {RES_1260, 1260, "1260p", "1260p"},
+    {RES_1440, 1440, "1440p", "1440p"}, {RES_1620, 1620, "1620p", "1620p"},
+    {RES_1800, 1800, "1800p", "1800p"}, {2, 2160, "4k", "4K"},
+    {RES_5K, 2880, "5k", "5K"}, {3, 3240, "6k", "6K"}, {4, 4320, "8k", "8K"},
+};
+
+int settings_resolution_index(int mode) {
+    int fallback = 0;
+    for (int i = 0; i < RES_COUNT; i++) {
+        if (g_resolutions[i].mode == mode) return i;
+        if (g_resolutions[i].mode == RES_DEFAULT) fallback = i;
+    }
+    return fallback;
+}
+
+static const char *const aa_names[AA_COUNT] = {"off", "smaa", "fxaa", "smaa_low", "smaa_ultra"};
+
+static float setting_float(const char *v, float lo, float hi, float def) {
+    char *end;
+    float x = strtof(v, &end);
+    return end != v && !*end && isfinite(x) && x >= lo && x <= hi ? x : def;
+}
+
+static int signed_setting(const char *v, int limit) {
+    char *end;
+    long x = strtol(v, &end, 10);
+    return end != v && !*end && x >= -limit && x <= limit ? (int)x : 0;
+}
+
 void settings_load(void) {
     static bool loaded;
     if (loaded) return;
@@ -125,7 +159,7 @@ void settings_load(void) {
         else if (!strcmp(key, "mouse_sensitivity")) g_settings.mouse_sens = atoi(val) < 10 ? 10 : atoi(val) > 1000 ? 1000 : atoi(val);
         else if (!strcmp(key, "mouse_invert_y")) g_settings.mouse_invert_y = atoi(val) != 0;
         else if (!strcmp(key, "mod_off")) settings_set_mod_off(val, true);
-        else if (!strcmp(key, "volume")) g_settings.volume = (float)atof(val);
+        else if (!strcmp(key, "volume")) g_settings.volume = setting_float(val, -1e30f, 1e30f, 1.0f);
         else if (!strcmp(key, "reverb")) g_settings.reverb = atoi(val) != 0;
         else if (!strcmp(key, "movie_audio")) g_settings.movie_audio = atoi(val) != 0;
         else if (!strcmp(key, "show_fps")) g_settings.show_fps = atoi(val) != 0;
@@ -133,21 +167,21 @@ void settings_load(void) {
         else if (!strcmp(key, "stick_deadzone")) g_settings.stick_deadzone = atoi(val) < 0 ? 0 : atoi(val) > 40 ? 40 : atoi(val);
         else if (!strcmp(key, "resolution")) {
             g_settings.res_chosen = true;
-            int n = atoi(val);
-            // (the menu's names too: "4k" alone read as 4 = 8K)
-            if (!strcasecmp(val, "1080p")) n = 1;
-            else if (!strcasecmp(val, "4k")) n = 2;
-            else if (!strcasecmp(val, "6k")) n = 3;
-            else if (!strcasecmp(val, "8k")) n = 4;
-            // (update 43: fixed sizes only - an older ini's match / dynamic become 1440p, its shares 1080p / 720p)
-            // (720p / 900p were in update 43's list and taken out again: 1080p, the smallest now)
-            // (0.2.6: 720p is back, for handhelds)
-            g_settings.res_mode = !strcasecmp(val, "1440p") ? RES_1440 : !strcasecmp(val, "5k") ? RES_5K : !strcasecmp(val, "720p") ? RES_720 : !strcasecmp(val, "540p") ? RES_540 :
-                                  (!strcasecmp(val, "900p") || strchr(val, '%')) ? 1 :
-                                  (n >= 1 && n <= 4) ? n : RES_DEFAULT;
+            int legacy = val[0] - '0';
+            g_settings.res_mode = !strcasecmp(val, "900p") || strchr(val, '%') ? 1 :
+                                  !val[1] && legacy >= 1 && legacy <= 4 ? legacy : RES_DEFAULT;
+            for (int i = 0; i < RES_COUNT; i++)
+                if (!strcasecmp(val, g_resolutions[i].key)) g_settings.res_mode = g_resolutions[i].mode;
         }
         else if (!strcmp(key, "upscaler")) g_settings.upscaler = !strcmp(val, "bilinear") ? UPSCALE_BILINEAR : UPSCALE_SHARP;  // (metalfx / fsr1: this OS's)
-        else if (!strcmp(key, "antialias")) g_settings.antialias = !strcmp(val, "off") ? AA_OFF : AA_SMAA;
+        else if (!strcmp(key, "antialias")) {
+            g_settings.antialias = AA_OFF;
+            for (int i = 0; i < AA_COUNT; i++)
+                if (!strcasecmp(val, aa_names[i])) g_settings.antialias = i;
+#ifdef __APPLE__
+            if (g_settings.antialias > AA_SMAA) g_settings.antialias = AA_SMAA;
+#endif
+        }
         else if (!strcmp(key, "deband")) g_settings.deband = atoi(val) != 0;
         else if (!strcmp(key, "aspect")) g_settings.aspect = !strcmp(val, "fill") ? ASPECT_FILL : ASPECT_16_9;
         else if (!strcmp(key, "frame_interp")) { g_settings.frame_interp = atoi(val) != 0; if (g_settings.frame_interp && g_settings.frame_rate == 60) g_settings.frame_rate = 120; }
@@ -166,8 +200,14 @@ void settings_load(void) {
                                  !strcmp(val, "medium") ? SHARPEN_MEDIUM : !strcmp(val, "high") ? SHARPEN_HIGH : SHARPEN_AUTO;
         else if (!strcmp(key, "menu_help")) g_settings.menu_help = atoi(val) != 0;
         else if (!strcmp(key, "frame_graph")) g_settings.frame_graph = atoi(val) != 0;
-        else if (!strcmp(key, "brightness")) g_settings.brightness = (float)atof(val);
-        else if (!strcmp(key, "saturation")) g_settings.saturation = (float)atof(val);
+        else if (!strcmp(key, "brightness")) g_settings.brightness = setting_float(val, 0.5f, 1.5f, 1.0f);
+        else if (!strcmp(key, "saturation")) g_settings.saturation = setting_float(val, 0, 2, 1.0f);
+        else if (!strcmp(key, "contrast")) g_settings.contrast = setting_float(val, 0.5f, 1.5f, 1.0f);
+        else if (!strcmp(key, "warmth")) g_settings.warmth = signed_setting(val, 100);
+        else if (!strcmp(key, "shadows")) g_settings.shadows = signed_setting(val, 100);
+        else if (!strcmp(key, "highlights")) g_settings.highlights = signed_setting(val, 100);
+        else if (!strcmp(key, "texture_detail")) g_settings.texture_detail = signed_setting(val, 2);
+        else if (!strcmp(key, "shadow_scale")) g_settings.shadow_scale = !strcmp(val, "4") ? 4 : !strcmp(val, "2") ? 2 : 1;
         else if (!strcmp(key, "button_layout"))
             g_settings.face_layout = !strcmp(val, "nintendo") ? FACE_POSITION : !strcmp(val, "xbox") ? FACE_NAME : FACE_AUTO;
         else if (!strcmp(key, "button_icons"))
@@ -183,13 +223,16 @@ void settings_load(void) {
     fclose(f);
     if (g_settings.volume < 0) g_settings.volume = 0;
     if (g_settings.volume > 2) g_settings.volume = 2;
-    if (!(g_settings.brightness >= 0.5f && g_settings.brightness <= 1.5f)) g_settings.brightness = 1.0f;
-    if (!(g_settings.saturation >= 0.0f && g_settings.saturation <= 2.0f)) g_settings.saturation = 1.0f;
     LOG("[settings] loaded\n");
 }
 
 void settings_save(void) {
-    FILE *f = fopen(SETTINGS_FILE, "w");
+    char tmp[1100];
+    if (snprintf(tmp, sizeof tmp, "%s.tmp", SETTINGS_FILE) >= (int)sizeof tmp) {
+        LOG("[settings] path too long\n");
+        return;
+    }
+    FILE *f = fopen(tmp, "wb");
     if (!f) { LOG("[settings] cannot write %s\n", SETTINGS_FILE); return; }
     fprintf(f, "# Odyssey Recomp settings (edited from the in-game menu: F1, Esc, or the controller's Home button)\n");
     fprintf(f, "fullscreen = %d\n", g_settings.fullscreen);
@@ -207,7 +250,7 @@ void settings_save(void) {
     fprintf(f, "vibration = %d\n", g_settings.rumble);
     fprintf(f, "stick_deadzone = %d\n", g_settings.stick_deadzone);
     fprintf(f, "upscaler = %s\n", g_settings.upscaler == UPSCALE_METALFX ? "metalfx" : g_settings.upscaler == UPSCALE_FSR1 ? "fsr1" : "bilinear");
-    fprintf(f, "antialias = %s\n", g_settings.antialias == AA_SMAA ? "smaa" : "off");
+    fprintf(f, "antialias = %s\n", aa_names[(unsigned)g_settings.antialias < AA_COUNT ? g_settings.antialias : AA_OFF]);
     fprintf(f, "deband = %d\n", g_settings.deband);
     fprintf(f, "aspect = %s\n", g_settings.aspect == ASPECT_FILL ? "fill" : "16:9");
     fprintf(f, "frame_interp = %d\n", g_settings.frame_interp);
@@ -221,19 +264,22 @@ void settings_save(void) {
     fprintf(f, "menu_help = %d\n", g_settings.menu_help);
     fprintf(f, "brightness = %.2f%c", g_settings.brightness, 10);
     fprintf(f, "saturation = %.2f%c", g_settings.saturation, 10);
+    fprintf(f, "shadow_scale = %d\n", g_settings.shadow_scale);
+    fprintf(f, "contrast = %.2f\nwarmth = %d\nshadows = %d\nhighlights = %d\ntexture_detail = %d\n",
+            g_settings.contrast, g_settings.warmth, g_settings.shadows, g_settings.highlights, g_settings.texture_detail);
     static const char *const fl[] = {"auto", "nintendo", "xbox"};
     fprintf(f, "button_layout = %s\n", fl[g_settings.face_layout % 3]);
     static const char *const bi[] = {"auto", "nintendo", "xbox", "playstation"};
     fprintf(f, "button_icons = %s\n", bi[g_settings.button_icons & 3]);
-    {
-        static const char *const mult[] = {"", "1080p", "4k", "6k", "8k"};
-        int m = g_settings.res_mode;
-        fprintf(f, "resolution = %s\n", m == RES_540 ? "540p" : m == RES_720 ? "720p" : m == RES_900 ? "900p" : m == RES_1440 ? "1440p"
-                                       : m == RES_5K ? "5k" : m >= 1 && m <= 4 ? mult[m] : "1440p");
-    }
+    fprintf(f, "resolution = %s\n", g_resolutions[settings_resolution_index(g_settings.res_mode)].key);
     fprintf(f, "language = %s\n", g_language_codes[g_settings.language > LANG_AUTO && g_settings.language < N_LANGUAGES
                                                      ? g_settings.language : LANG_AUTO]);
     for (int i = 0; i < g_nmod_off; i++) fprintf(f, "mod_off = %s\n", g_mod_off[i]);
     bind_settings_save(f);
-    fclose(f);
+    bool ok = fflush(f) == 0 && !ferror(f);
+    if (fclose(f) != 0) ok = false;
+    if (!ok || !plat_replace_file(tmp, SETTINGS_FILE)) {
+        remove(tmp);
+        LOG("[settings] couldn't safely replace %s\n", SETTINGS_FILE);
+    }
 }

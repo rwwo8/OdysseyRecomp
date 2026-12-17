@@ -465,6 +465,44 @@ extern "C" void renderer_get_scale(float *sx, float *sy);
 extern "C" int input_pad_family(void);  // runtime/hle/input.c
 extern "C" double output_scale_dynamic_factor(void);
 
+#ifndef __APPLE__
+// Derive the preset from the live values so an ini edit or VRAM fallback never leaves a stale label.
+static void rendering_preset(void) {
+    struct Preset { int resolution, aa, aniso, shadows, sharp; bool smooth; };
+    static const Preset profiles[] = {
+        {RES_720, AA_OFF, 4, 1, SHARPEN_AUTO, false},
+        {1, AA_FXAA, 8, 1, SHARPEN_AUTO, true},
+        {RES_1440, AA_SMAA, 16, 1, SHARPEN_AUTO, true},
+        {RES_1800, AA_SMAA, 16, 2, SHARPEN_LOW, true},
+        {2, AA_SMAA_ULTRA, 16, 2, SHARPEN_AUTO, true},
+    };
+    static const char *const names[] = {"Handheld", "Performance", "Balanced", "Quality", "Ultra 4K", "Custom"};
+    constexpr int count = sizeof profiles / sizeof profiles[0];
+    int i = count;
+    if (g_settings.upscaler == UPSCALE_FSR1 && !g_settings.texture_detail) {
+        for (int j = 0; j < count; j++) {
+            const Preset &p = profiles[j];
+            if (g_settings.res_mode == p.resolution && g_settings.antialias == p.aa && g_settings.aniso == p.aniso &&
+                g_settings.shadow_scale == p.shadows && g_settings.sharpen == p.sharp && g_settings.deband == p.smooth) i = j;
+        }
+    }
+    if (!opt_choice("Graphics preset", &i, names, count + (i == count), count,
+                    "Handheld uses 720p, Performance 1080p, Balanced 1440p, Quality 1800p and Ultra 4K 2160p. "
+                    "Changes rendering, sharpening and smooth gradients. Keeps your display, frame rate and color settings. "
+                    "Adjust any rendering option to customize.") || i >= count) return;
+    const Preset &p = profiles[i];
+    g_settings.res_mode = p.resolution;
+    g_settings.res_chosen = true;
+    g_settings.antialias = p.aa;
+    g_settings.aniso = p.aniso;
+    g_settings.shadow_scale = p.shadows;
+    g_settings.upscaler = UPSCALE_FSR1;
+    g_settings.texture_detail = 0;
+    g_settings.sharpen = p.sharp;
+    g_settings.deband = p.smooth;
+}
+#endif
+
 static void tab_display(void) {
     float scale = ImGui::GetFontSize() / 34;
     opt_begin("##video", scale);
@@ -532,19 +570,13 @@ static void tab_display(void) {
 #endif
 
     opt_section("Rendering");
-    // display order -> RES_* (the ini / enum order predates the menu order)
-    // (up to 8K: 7680 x 4320 - more only ran out of GPU memory)
-    // (named by their size, fixed sizes only: Match display, Dynamic and the shares of the display removed for more
-    // quality steps - the player, 2026-11-07; 720p / 900p taken out again, the player's wish)
-    // (0.2.6: 720p back for handhelds - the Steam Deck's own default: its screen is 800p)
-    // (0.2.9: 540p, for weak integrated GPUs - a store report asked to go lower than 720p)
-    static const char *res[] = {"540p (weak GPUs)", "720p (handhelds)", "1080p", "1440p", "4K", "5K", "6K", "8K"};
-    static const int res_mode[] = {RES_540, RES_720, 1, RES_1440, 2, RES_5K, 3, 4};
-    enum { RES_DEFAULT_AT = 3 };
-    enum { NRES = sizeof res_mode / sizeof res_mode[0] };
+#ifndef __APPLE__
+    rendering_preset();
+#endif
     {
-        int ri = RES_DEFAULT_AT;
-        for (int i = 0; i < NRES; i++) if (res_mode[i] == g_settings.res_mode) ri = i;
+        int ri = settings_resolution_index(g_settings.res_mode);
+        const char *res[RES_COUNT];
+        for (int i = 0; i < RES_COUNT; i++) res[i] = g_resolutions[i].label;
         float sx, sy;
         renderer_get_scale(&sx, &sy);
         char d[400];
@@ -552,7 +584,10 @@ static void tab_display(void) {
                               "your display's resolution the picture gets smoother still (supersampling), at more GPU "
                               "cost (the Switch renders 900p).\n\n"
                               "Rendering at %.0f x %.0f.", 1600.0 * sx, 900.0 * sy);
-        if (opt_choice("Internal resolution", &ri, res, NRES, RES_DEFAULT_AT, d, false)) g_settings.res_mode = res_mode[ri];
+        if (opt_choice("Internal resolution", &ri, res, RES_COUNT, settings_resolution_index(RES_DEFAULT), d, false)) {
+            g_settings.res_mode = g_resolutions[ri].mode;
+            g_settings.res_chosen = true;
+        }
     }
     {   // each OS's own upscaler next to bilinear (UPSCALE_SHARP: MetalFX on macOS, AMD FSR 1 on Windows)
 #ifdef __APPLE__
@@ -567,11 +602,30 @@ static void tab_display(void) {
         int ui = g_settings.upscaler == UPSCALE_BILINEAR ? 0 : 1;
         if (opt_choice("Upscaler", &ui, ups, 2, 1, ud)) g_settings.upscaler = ui ? UPSCALE_SHARP : UPSCALE_BILINEAR;
     }
+#ifdef __APPLE__
     static const char *aa[] = {"Off", "SMAA"};
     opt_choice("Anti-aliasing", &g_settings.antialias, aa, 2, AA_OFF,
                "Smooths jagged edges of the game image before it is scaled to the window. SMAA: finds the edges and "
                "blends only along them, so textures stay sharp. Most useful at a lower internal resolution.");
-#ifndef __APPLE__  // (Vulkan: exec.c post_process)
+#else
+    {
+        static const char *const names[] = {"Off", "FXAA", "SMAA Low", "SMAA High", "SMAA Ultra"};
+        static const int modes[] = {AA_OFF, AA_FXAA, AA_SMAA_LOW, AA_SMAA, AA_SMAA_ULTRA};
+        int i = 0;
+        for (int j = 0; j < AA_COUNT; j++) if (g_settings.antialias == modes[j]) i = j;
+        if (opt_choice("Anti-aliasing", &i, names, AA_COUNT, 0,
+                       "FXAA smooths edges in one pass and can soften small text. SMAA keeps texture detail. "
+                       "High matches the previous SMAA setting. Ultra searches farther along fine edges."))
+            g_settings.antialias = modes[i];
+    }
+    {
+        static const char *const names[] = {"Original", "2x", "4x"};
+        int i = g_settings.shadow_scale == 4 ? 2 : g_settings.shadow_scale == 2 ? 1 : 0;
+        if (opt_choice("Shadow resolution", &i, names, 3, 0,
+                       "Raises the resolution of supported scene and character shadow maps. "
+                       "2x uses four times the pixels per map. 4x is for powerful GPUs."))
+            g_settings.shadow_scale = 1 << i;
+    }
     {
         static const char *sh[] = {"Off", "Low", "Medium", "High", "Auto"};
         static const int order[] = {SHARPEN_AUTO, SHARPEN_OFF, SHARPEN_LOW, SHARPEN_MEDIUM, SHARPEN_HIGH};
@@ -597,6 +651,14 @@ static void tab_display(void) {
             g_settings.aniso = val[i];
     }
 #ifndef __APPLE__  // (Vulkan: exec.c post_process "grade.frag")
+    {
+        static const char *const detail[] = {"Very soft", "Soft", "Original", "Sharp", "Extra sharp"};
+        int i = g_settings.texture_detail + 2;
+        if (opt_choice("Texture detail", &i, detail, 5, 2,
+                       "Adjusts which mip level filtered surfaces use. Sharper distant detail can shimmer in motion. "
+                       "Use a softer setting to reduce shimmer.", false))
+            g_settings.texture_detail = i - 2;
+    }
     opt_section("Picture");
     {
         int b = (int)lroundf(g_settings.brightness * 100);
@@ -604,10 +666,24 @@ static void tab_display(void) {
                     "Lighter or darker middle tones; black stays black and white stays white. For a dark room, or a "
                     "display that shows the game too dark or too bright."))
             g_settings.brightness = b / 100.0f;
+        int contrast = (int)lroundf(g_settings.contrast * 100);
+        if (opt_int("Contrast", &contrast, 50, 150, 5, 100, "%d%%",
+                    "Separates dark and light tones around middle gray while retaining black and white."))
+            g_settings.contrast = contrast / 100.0f;
+        opt_int("Shadow brightness", &g_settings.shadows, -100, 100, 5, 0, "%+d",
+                "Raise dark tones to reveal detail in caves, or lower them for deeper shade.");
+        opt_int("Highlights", &g_settings.highlights, -100, 100, 5, 0, "%+d",
+                "Lower bright tones for a softer sky or raise them for a brighter image.");
         int s = (int)lroundf(g_settings.saturation * 100);
         if (opt_int("Color saturation", &s, 0, 200, 5, 100, "%d%%",
                     "How strong the colors are. 100%: as the game; more: more vivid; 0%: black and white."))
             g_settings.saturation = s / 100.0f;
+        opt_int("Color warmth", &g_settings.warmth, -100, 100, 5, 0, "%+d",
+                "Move left for cooler blues or right for warmer reds. Zero keeps the original colors.");
+        if (opt_action("Reset picture", "Restore", "Restores the six picture controls. Rendering and display settings stay as selected.")) {
+            g_settings.brightness = g_settings.saturation = g_settings.contrast = 1.0f;
+            g_settings.warmth = g_settings.shadows = g_settings.highlights = 0;
+        }
     }
 #endif
 #ifndef __APPLE__  // (Vulkan: nvn/vulkan/textures.c "Banding")

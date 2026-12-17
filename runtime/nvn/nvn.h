@@ -44,8 +44,10 @@ typedef struct NvnTexture {
     uint32_t twin_gen;
     uint32_t rd_epoch, wr_epoch, snap_epoch;  // (textures.c: read / first written in a game frame; its frame-start copy)
     bool carry;  // (textures.c) a frame read it before writing it: what replays draw into it must not reach the game
+    uint64_t init_present;  // (objects.c) the presents counted when the game initialized it (research: upload timing)
     bool window;  // one of the window's textures (nvnWindowInitialize): what is drawn into it is dithered (exec.c draw_;
                   // past addr: not part of the description, so its other initializations still find it)
+    bool shadow_map;  // Vulkan, identified at depth-only pass creation, independent of window scale
 } NvnTexture;
 
 typedef struct {
@@ -53,7 +55,7 @@ typedef struct {
     float lod_min, lod_max, lod_bias, max_aniso;
     float border[4];
     void *backend;
-    int32_t backend_aniso;  // (vulkan/textures.c) Video tab "Anisotropic filtering" the backend sampler was made with, + 1
+    int32_t backend_aniso;  // Vulkan sampler key for anisotropic filtering and texture detail
 } NvnSamplerDesc;
 
 typedef struct {
@@ -100,6 +102,7 @@ typedef struct NvnSync {
     volatile int signaled;
     volatile uint64_t seq;  // GPU submission this fence belongs to (renderer_fence_seq), 0 = none
     uint64_t ticket;        // the render thread's item that fences it (rqueue.c; 0: none)
+    uint64_t fenced_at;     // (ODYSSEY_LOG_SYNC) the presents counted when the game fenced it
 } NvnSync;
 
 // ---- command recording (runtime/nvn/cmdbuf.c: records in host memory, counted against the game's command memory)

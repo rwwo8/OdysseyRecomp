@@ -20,7 +20,7 @@ static char g_root[1024], g_start[1024], g_exe_dir[1024];
 
 #ifdef _WIN32
 #define SEP "\\"
-static bool is_link(const char *p) {  // symlink or junction
+bool rt_is_link(const char *p) {  // symlink or junction
     DWORD a = GetFileAttributesA(p);
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT);
 }
@@ -28,7 +28,7 @@ static bool resolve(const char *p, char *out, size_t n) { return _fullpath(out, 
 #define path_eq(a, b) (_stricmp(a, b) == 0)
 #else
 #define SEP "/"
-static bool is_link(const char *p) {
+bool rt_is_link(const char *p) {
     struct stat st;
     return lstat(p, &st) == 0 && S_ISLNK(st.st_mode);
 }
@@ -166,24 +166,31 @@ static const char *const GAME_FILES[] = {"exefs", "romfs", "romfs.bin", GAMELIB_
 static bool game_dir_ok(const char *game_dir) {
     char want[1100], got[1100];
     snprintf(want, sizeof want, "%s" SEP "extracted", g_root);
-    if (!g_root[0] || is_link(game_dir) || !resolve(game_dir, got, sizeof got)) return false;
+    if (!g_root[0] || rt_is_link(game_dir) || !resolve(game_dir, got, sizeof got)) return false;
     return path_eq(want, got);
 }
 
-bool rt_remove_game_file(const char *game_dir, const char *name) {
+bool rt_game_file_ok(const char *game_dir, const char *name) {
     bool known = false;
     for (size_t i = 0; i < sizeof GAME_FILES / sizeof *GAME_FILES; i++) known |= !strcmp(name, GAME_FILES[i]);
     if (!known || !game_dir_ok(game_dir)) {
-        fprintf(stderr, "[paths] refusing to delete %s/%s (not app-created game files in the data root)\n", game_dir, name);
+        fprintf(stderr, "[paths] refusing to change %s/%s (not app-created game files in the data root)\n", game_dir, name);
         return false;
     }
     char p[1100];
     snprintf(p, sizeof p, "%s" SEP "%s", game_dir, name);
-    if (!exists(p) && !is_link(p)) return true;
-    if (is_link(p)) {
-        fprintf(stderr, "[paths] refusing to delete %s (a link)\n", p);
+    if (rt_is_link(p)) {
+        fprintf(stderr, "[paths] refusing to change %s (a link)\n", p);
         return false;
     }
+    return true;
+}
+
+bool rt_remove_game_file(const char *game_dir, const char *name) {
+    if (!rt_game_file_ok(game_dir, name)) return false;
+    char p[1100];
+    snprintf(p, sizeof p, "%s" SEP "%s", game_dir, name);
+    if (!exists(p)) return errno == ENOENT;
     return is_dir(p) ? plat_remove_tree(p) : remove(p) == 0;  // (plat_remove_tree doesn't follow links inside)
 }
 
@@ -200,7 +207,7 @@ bool rt_remove_game_files(const char *game_dir) {
 
 static unsigned long long tree_size(const char *p) {
     struct stat st;
-    if (is_link(p) || stat(p, &st) != 0) return 0;
+    if (rt_is_link(p) || stat(p, &st) != 0) return 0;
     if (!S_ISDIR(st.st_mode)) return (unsigned long long)st.st_size;
     unsigned long long n = 0;
     DIR *d = opendir(p);

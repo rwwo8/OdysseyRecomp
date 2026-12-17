@@ -1,6 +1,7 @@
 // Guest address -> recompiled function lookup, and host (HLE) function registry.
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -353,6 +354,10 @@ static void note_driver_crash(const char *mod) {
     if (!g_vk_driver_tag[0] || !(strstr(low, "amdvlk") || strstr(low, "nvoglv") || strstr(low, "igvk") ||
                                  strstr(low, "libvulkan_") || strstr(low, "nvidia") || strstr(low, "amdxc")))
         return;
+    // Several compiler threads can fault together. A second open with "w" can
+    // truncate the first thread's completed marker just as the process exits.
+    static atomic_flag reporting = ATOMIC_FLAG_INIT;
+    if (atomic_flag_test_and_set(&reporting)) return;
     FILE *f = fopen("cache/driver.crash", "w");
     if (f) { fprintf(f, "%s %s\n", g_vk_driver_tag, mod); fclose(f); }
     fprintf(stderr, "[vk] the crash is in the graphics driver (%s): whole pipelines only from the next start (cache/driver.crash)\n", mod);

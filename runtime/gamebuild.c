@@ -334,7 +334,7 @@ static PlatProc start_compile(const Tools *t, const Unit *u, bool entry) {
 }
 
 // ------------------------------------------------------------------ the build
-bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size_t why_size) {
+bool gamebuild_run(const char *game_dir, const char *stage, const GameBuildOpts *o, char *why, size_t why_size) {
     uint64_t t0 = plat_now_ns();
     static bool registered;
     if (!registered) registered = true, atexit(end_all);
@@ -343,14 +343,13 @@ bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size
         snprintf(why, why_size, "the game code builder is missing from this copy of " RT_APP_NAME);
         return false;
     }
-    char work[1100], lib[1100], tmp[1100];
-    snprintf(work, sizeof work, "%s" SEP ".gamebuild", game_dir);
-    snprintf(lib, sizeof lib, "%s" SEP "%s", game_dir, GAMELIB_NAME);
-    snprintf(tmp, sizeof tmp, "%s" SEP "%s.tmp", work, GAMELIB_NAME);
-    rt_remove_game_file(game_dir, ".gamebuild");
-    rt_remove_game_file(game_dir, GAMELIB_NAME);
-    rt_remove_game_file(game_dir, GAMELIB_NAME ".id");
-    mkdir(work, 0755);
+    char work[1100], tmp[1100];
+    snprintf(work, sizeof work, "%s" SEP "work", stage);
+    snprintf(tmp, sizeof tmp, "%s" SEP "%s", stage, GAMELIB_NAME);
+    if (mkdir(work, 0755) != 0) {
+        snprintf(why, why_size, "can't create the game code build directory");
+        return false;
+    }
     if (t.zig) {  // its caches in the work folder too (deleted below), not ~/.cache: hundreds of MB, used once
         char zc[1200];
         snprintf(zc, sizeof zc, "%s" SEP "zig-cache", work);
@@ -574,18 +573,18 @@ bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size
         }
     }
     if (ok) {
-        remove(lib);
-        char idp[1100];
-        snprintf(idp, sizeof idp, "%s.id", lib);
-        FILE *f = NULL;
-        if (rename(tmp, lib) != 0 || !(f = fopen(idp, "wb")) || fprintf(f, "%s\n", GAMELIB_ID) < 0) {
+        char idp[1120];
+        snprintf(idp, sizeof idp, "%s.id", tmp);
+        FILE *f = fopen(idp, "wbx");
+        bool id_ok = f && fprintf(f, "%s\n", GAMELIB_ID) >= 0;
+        if (f && fclose(f) != 0) id_ok = false;
+        struct stat st;
+        if (!id_ok || stat(tmp, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) {
             snprintf(why, why_size, "the game code couldn't be saved");
             ok = false;
         }
-        if (f) fclose(f);
     }
     free(units.u);
-    if (!getenv("ODYSSEY_KEEP_GAMEBUILD")) rt_remove_game_file(game_dir, ".gamebuild");  // the C, the objects, the logs
     LOG("[gamebuild] %s in %.0fs\n", ok ? "done" : "failed", (double)(plat_now_ns() - t0) / 1e9);
     if (ok && o->progress) o->progress(1, "Finishing...");
     return ok;

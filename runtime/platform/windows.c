@@ -221,6 +221,15 @@ static void log_to_file_without_console(void) {
     _putenv("ODYSSEY_LOG_APPEND=1");
 }
 
+// SDL reports the whole machine even if Windows restricts us to a subset of it.
+int plat_available_cpus(int logical) {
+    DWORD_PTR mask, system_mask;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &mask, &system_mask) || !mask) return logical;
+    int n = 0;
+    for (; mask; mask &= mask - 1) n++;
+    return n < logical ? n : logical;
+}
+
 // The recompiled game code is built for x86-64-v3 (Makefile GENARCH: AVX2, FMA, BMI2): say so instead of crashing
 // with an illegal instruction on an older CPU.
 // (0.2.7, GitHub #23) Without AVX2 (Ivy Bridge and older) the game code is built for x86-64-v2 instead (gamebuild.c):

@@ -114,11 +114,8 @@ void output_scale(double dw, double dh, double want, double now, double gpu_ms, 
     int mode = g_settings.res_mode;
     if (forced > 0) h = forced;
     else if (mode >= 1 && mode <= 8) h = mode;
-    else if (mode == RES_540) h = 540.0 / 1080.0;
-    else if (mode == RES_720) h = 720.0 / 1080.0;
     else if (mode == RES_900) h = 900.0 / 1080.0;
-    else if (mode == RES_1440) h = 1440.0 / 1080.0;
-    else if (mode == RES_5K) h = 2880.0 / 1080.0;
+    else if (mode >= RES_720) h = g_resolutions[settings_resolution_index(mode)].height / 1080.0;
     else {
         h = fit;  // Match display
         // ...but never below the game's own GAME_H lines: a smaller window (1280 x 720 at 100% display scaling) gets

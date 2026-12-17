@@ -221,7 +221,7 @@ bool renderer_texture_presented(NvnTexture *t) {
 
 void renderer_texture_scale(NvnTexture *t, float *sx, float *sy) {
     TexBackend *b = t ? (TexBackend *)t->backend : NULL;
-    if (b && b->scalable) { *sx = b->sx; *sy = b->sy; }
+    if (b && (b->scalable || t->shadow_map)) { *sx = b->sx; *sy = b->sy; }
     else { *sx = 1; *sy = 1; }
 }
 
@@ -262,10 +262,10 @@ void vk_collect_dead(void) {
 
 static void create_image(NvnTexture *t, TexBackend *b) {
     VkFmt mf = fmt_of(t->format);
-    b->sx = b->scalable ? g_rs_x : 1;
-    b->sy = b->scalable ? g_rs_y : 1;
+    b->sx = b->scalable ? g_rs_x : t->shadow_map ? g_settings.shadow_scale : 1;
+    b->sy = b->scalable ? g_rs_y : t->shadow_map ? g_settings.shadow_scale : 1;
     uint32_t tw = t->width ? t->width : 1, th = t->height ? t->height : 1;
-    if (b->scalable) {
+    if (b->scalable || t->shadow_map) {
         tw = (uint32_t)lroundf(tw * b->sx); th = (uint32_t)lroundf(th * b->sy);
         if (tw < 1) tw = 1;
         if (th < 1) th = 1;
@@ -328,6 +328,8 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (depthfmt) usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     else if (format_supports(vf, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (g_vk.storage_write && type == VK_IMAGE_TYPE_3D && (t->flags & 4) &&
+        format_supports(vf, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     VkImageCreateFlags flags = 0;
     if (!depthfmt) flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;  // format views (NVN texture views, raw sRGB views)
     if (type == VK_IMAGE_TYPE_2D && layers >= 6 && tw == th && samples == 1) flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
@@ -352,16 +354,17 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         // "vmaCreateImage failed: -2", GitHub #9)
         if (r != VK_SUCCESS) {
             extern void settings_save(void);
-            // one step down the menu's list (0.2.9: at 720p it went UP to 1080p, "lowered to 1080p")
-            static const int order[] = {RES_540, RES_720, 1, RES_1440, 2, RES_5K, 3, 4};
-            static const char *const names[] = {"540p", "720p", "1080p", "1440p", "4K", "5K", "6K", "8K"};
-            int m = g_settings.res_mode, at = 2;  // (an older ini's other modes: as 1080p)
-            for (int i = 0; i < 8; i++) if (order[i] == m) at = i;
-            int low = at > 0 ? order[at - 1] : order[at];
+            int at = settings_resolution_index(g_settings.res_mode);
             char said[64] = "";
-            if (at > 0) {
-                g_settings.res_mode = low; g_settings.res_chosen = true; settings_save();
-                snprintf(said, sizeof said, " Internal resolution was lowered to %s.", names[at - 1]);
+            if (g_settings.shadow_scale > 1) {
+                g_settings.shadow_scale = 1;
+                settings_save();
+                snprintf(said, sizeof said, " Shadow resolution was reset to 1x.");
+            } else if (at > 0) {
+                g_settings.res_mode = g_resolutions[at - 1].mode;
+                g_settings.res_chosen = true;
+                settings_save();
+                snprintf(said, sizeof said, " Internal resolution was lowered to %s.", g_resolutions[at - 1].label);
             }
             FATAL("Out of graphics memory (a %ux%u image).%s Close other programs that use the GPU and start the game again.\n", tw, th, said);
         }
@@ -376,6 +379,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         depthfmt = false;
     }
     b->format = vf;
+    b->storage = (ci.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
     b->width = tw; b->height = th; b->depth = depth; b->layers = layers; b->levels = levels; b->samples = samples;
     b->aspect = depthfmt ? aspect_of(t->format) : VK_IMAGE_ASPECT_COLOR_BIT;
     b->base_type = type == VK_IMAGE_TYPE_1D ? (layers > 1 ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D)
@@ -476,11 +480,14 @@ static void rescale_contents(const TexBackend *o, TexBackend *n) {
     if (nlog++ < 8) LOG("[res] target %ux%u -> %ux%u: its contents scaled over\n", o->width, o->height, n->width, n->height);
 }
 
+extern _Atomic uint64_t g_tex_create_ns;  // (below: exec.c's hitch lines)
 static TexBackend *tex_backend(NvnTexture *t) {
     TexBackend *b = t->backend;
     if (b) {
         // output resolution changed, or smooth gradients switched on / off (create_image "Banding"): reallocate
-        if (b->scalable && (b->sx != g_rs_x || b->sy != g_rs_y || (b->debandable && !b->guest_format == vk_deband()))) {
+        float scale = t->shadow_map ? g_settings.shadow_scale : 1;
+        if (b->scalable ? (b->sx != g_rs_x || b->sy != g_rs_y || (b->debandable && !b->guest_format == vk_deband()))
+                        : b->sx != scale) {
             TexBackend old = *b;
             views_forget(b);
             b->image = VK_NULL_HANDLE;
@@ -504,7 +511,9 @@ static TexBackend *tex_backend(NvnTexture *t) {
             last_w = t->width; last_h = t->height;
         }
     }
+    uint64_t tc = plat_now_ns();
     create_image(t, b);
+    g_tex_create_ns += plat_now_ns() - tc;
     t->backend = b;
     live_add(t, b);
     return b;
@@ -569,7 +578,7 @@ static uint64_t fnv_sample(const uint8_t *p, uint64_t n) {
 
 static pthread_mutex_t pending_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static bool tex_scaled(const TexBackend *b) { return b->scalable && (b->sx != 1 || b->sy != 1); }
+static bool tex_scaled(const TexBackend *b) { return b->sx != 1 || b->sy != 1; }
 
 // A buffer -> image copy in guest texels. A scaled allocation (a screen-shaped texture the CPU fills: a video frame,
 // a target the game uploads into) gets the region through a temporary guest-sized image, scaled into place - copied
@@ -639,7 +648,14 @@ static void upload_pending(TexBackend *b) {
 }
 
 uint64_t prof_tex_checks, prof_tex_samples, prof_tex_full, prof_tex_full_bytes, prof_tex_dyn, prof_tex_watch_skips;
+_Atomic uint64_t g_tex_upload_ns, g_tex_astc_ns, g_tex_hash_ns, g_tex_desw_ns, g_tex_bytes, g_tex_create_ns;  // (exec.c's hitch lines: CPU time in texture uploads / ASTC decoding)
+static void upload_texture_(NvnTexture *t, TexBackend *b);
 static void upload_texture(NvnTexture *t, TexBackend *b) {
+    uint64_t t0 = plat_now_ns();
+    upload_texture_(t, b);
+    g_tex_upload_ns += plat_now_ns() - t0;
+}
+static void upload_texture_(NvnTexture *t, TexBackend *b) {
     if (!t->addr || t->target == 10) return;
     uint64_t frame = vk_frame_counter();
     // the game's button font: uploaded again when its pictures should change (Controls tab, another controller)
@@ -665,29 +681,55 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     // ~2.4 MB a frame in the overworld). The periodic full hash stays as a safety net. ODYSSEY_VK_TEX_WATCH=0: off.
     static int watch = -1;
     if (watch < 0) { const char *e = getenv("ODYSSEY_VK_TEX_WATCH"); watch = !e || atoi(e) != 0; }
+    bool defer_hash = false, clean_baseline = false;
     if (watch && !always_full) {
         extern int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
         uint32_t now = 0;
         int ch = vk_pages_changed(t->addr, total, b->wgen, &now);
         if (ch >= 0) {
             b->wgen = now;
+            // Static images are uploaded unconditionally on first use. Write watch
+            // can certify later clean frames without reading every texel twice.
+            defer_hash = !b->uploaded && !b->dynamic && total <= (4u << 20);
             if (!ch && b->uploaded && !regen) {
-                if (!periodic) { prof_tex_watch_skips++; return; }
+                // Build the missing baseline only after write watch confirms the
+                // image is unchanged. Share the existing 4 MiB/frame budget.
+                if (!periodic && b->hash_pending && total <= full_hash_budget && frame != b->full_frame) {
+                    full_hash_budget -= total;
+                    clean_baseline = true;
+                } else if (!periodic) { prof_tex_watch_skips++; return; }
                 if (b->dynamic) full_hash_budget -= total;  // (the others took theirs above)
             }
         }
     }
-    if (!full && !regen) {
-        prof_tex_samples++;
-        uint64_t sh = fnv_sample(mem, total);
-        if (sh == b->sample_hash) return;
+    // No baseline means a dirty page, tracking failure or periodic safety
+    // check must refresh the image. Never compare against an unset hash.
+    bool pending = b->hash_pending;
+    uint64_t h = 0;
+    if (!defer_hash) {
+        if (!pending && !full && !regen) {
+            prof_tex_samples++;
+            if (fnv_sample(mem, total) == b->sample_hash) return;
+        }
+        prof_tex_full++; prof_tex_full_bytes += total; if (b->dynamic) prof_tex_dyn++;
+        uint64_t th = plat_now_ns();
+        h = hash_full(mem, total);
+        g_tex_hash_ns += plat_now_ns() - th;
+        b->sample_hash = fnv_sample(mem, total);
     }
-    prof_tex_full++; prof_tex_full_bytes += total; if (b->dynamic) prof_tex_dyn++;
-    uint64_t h = hash_full(mem, total);
+    b->hash_pending = defer_hash;
     b->full_frame = frame;
-    b->sample_hash = fnv_sample(mem, total);
-    if (b->uploaded && h == b->data_hash && !regen) return;
-    if (b->uploaded && h != b->data_hash) b->dynamic = true;
+    if (clean_baseline) { b->data_hash = h; return; }
+    if (b->uploaded && !pending && h == b->data_hash && !regen) return;
+    if (!b->uploaded) {  // ODYSSEY_LOG_FIRST_UPLOAD=<frame>: that frame's first uploads, and when the game made them
+        static long at = -1;
+        if (at < 0) at = getenv("ODYSSEY_LOG_FIRST_UPLOAD") ? atol(getenv("ODYSSEY_LOG_FIRST_UPLOAD")) : 0;
+        extern uint64_t renderer_present_count(void);
+        if (at && (long)frame == at)
+            LOG("[first-upload] %ux%u fmt %#x flags %#x %llu KB, made %lld presents before (dynamic %d)\n", t->width, t->height, t->format,
+                t->flags, (unsigned long long)(total >> 10), (long long)(renderer_present_count() - t->init_present), b->dynamic);
+    }
+    if (b->uploaded && (pending || h != b->data_hash)) b->dynamic = true;
     if (!b->glyphs) b->glyphs = glyphs_is_sheet(t, mem, total);  // (new contents: the game's own bytes? size first)
     if (b->glyphs) b->glyph_gen = glyphs_generation();
     b->data_hash = h;
@@ -714,8 +756,10 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
                 uint8_t *blocks = malloc((uint64_t)l.wb * l.hb * 16);
                 if (linear) for (uint32_t y = 0; y < l.hb; y++) memcpy(blocks + (uint64_t)y * l.wb * 16, src + (uint64_t)y * t->stride, l.wb * 16);
                 else tegra_deswizzle(src, blocks, l.wb, l.hb, 1, 16, l.block_height_log2, l.block_depth_log2);
-                VkSpan s = vk_transient((uint64_t)l.w * l.h * 4, 16);
+                VkSpan s = vk_staging((uint64_t)l.w * l.h * 4, 16);
+                uint64_t ta = plat_now_ns();
                 astc_decode_ldr(blocks, l.w, l.h, b->astc_bw, b->astc_bh, b->astc_srgb, s.ptr);
+                g_tex_astc_ns += plat_now_ns() - ta;
                 free(blocks);
                 VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = l.w, .bufferImageHeight = l.h,
                                         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, layer, 1},
@@ -730,14 +774,17 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
             uint64_t sz = (uint64_t)row * l.hb * l.d;
             bool expand = mf.expand_rgb && fi->bpb == 3;
             uint32_t out_row = expand ? l.wb * 4 : row;
-            VkSpan s = vk_transient((uint64_t)out_row * l.hb * l.d, 16);
+            VkSpan s = vk_staging((uint64_t)out_row * l.hb * l.d, 16);
             uint8_t *lin = expand ? malloc(sz) : s.ptr;
             const uint8_t *src = (const uint8_t *)(uintptr_t)t->addr + layer * layer_size + l.offset;
             if (linear) {
                 for (uint32_t y = 0; y < l.hb; y++) memcpy(lin + (uint64_t)y * row, src + (uint64_t)y * t->stride, row);
             } else {
+                uint64_t td = plat_now_ns();
                 tegra_deswizzle(src, lin, l.wb, l.hb, l.d, fi->bpb, l.block_height_log2, l.block_depth_log2);
+                g_tex_desw_ns += plat_now_ns() - td;
             }
+            g_tex_bytes += sz;
             if (b->glyphs && lv == 0 && layer == 0) glyphs_patch(lin, l.wb, l.hb);
             if (expand) {  // RGB8 -> RGBA8
                 uint8_t *o = s.ptr;
@@ -1180,8 +1227,9 @@ static VkCompareOp compare_op(uint32_t f) {
 
 VkSampler vk_sampler(NvnSamplerDesc *d) {
     // (made again when the Video tab's anisotropic filtering changed: the samplers below are shared by state)
-    if (d->backend && d->backend_aniso == g_settings.aniso + 1) return (VkSampler)d->backend;
-    d->backend_aniso = g_settings.aniso + 1;
+    int aniso = g_settings.aniso, detail = g_settings.texture_detail;
+    int filter_key = aniso + 1 + 32 * (detail + 2);
+    if (d->backend && d->backend_aniso == filter_key) return (VkSampler)d->backend;
     VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     si.magFilter = d->mag_filter == 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     uint32_t mf = d->min_filter;
@@ -1219,17 +1267,24 @@ VkSampler vk_sampler(NvnSamplerDesc *d) {
     if (d->max_aniso > 1) { si.anisotropyEnable = VK_TRUE; si.maxAnisotropy = fminf(d->max_aniso, 16); }
     // Video tab "Anisotropic filtering": textures seen at a slant (the ground ahead, walls along the path) stay sharp
     // instead of blurring into the distance. Only for mipmapped, filtered textures; the game's own higher value stays.
-    if (g_settings.aniso > 1 && mf >= 2 && si.minFilter == VK_FILTER_LINEAR && !d->compare_mode &&
-        (!si.anisotropyEnable || si.maxAnisotropy < g_settings.aniso)) {
-        si.anisotropyEnable = VK_TRUE;
-        si.maxAnisotropy = (float)g_settings.aniso;
+    if (mf >= 2 && si.minFilter == VK_FILTER_LINEAR && !d->compare_mode) {
+        si.mipLodBias -= 0.25f * detail;
+        if (aniso > 1 && (!si.anisotropyEnable || si.maxAnisotropy < aniso)) {
+            si.anisotropyEnable = VK_TRUE;
+            si.maxAnisotropy = (float)aniso;
+        }
     }
+    float bias_limit = g_vk.props.limits.maxSamplerLodBias;
+    si.mipLodBias = fminf(bias_limit, fmaxf(-bias_limit, si.mipLodBias));
     static float lodmin = -1;
     if (lodmin < 0) lodmin = getenv("ODYSSEY_LOD_MIN") ? (float)atof(getenv("ODYSSEY_LOD_MIN")) : 0;
     if (lodmin > 0 && mf > 1) si.minLod = fmaxf(si.minLod, lodmin);
     static int stest = -1;
     if (stest < 0) stest = getenv("ODYSSEY_SAMPLER_TEST") != NULL;
     if (stest && mf > 1) { si.minLod = 0; si.maxLod = VK_LOD_CLAMP_NONE; si.anisotropyEnable = VK_TRUE; si.maxAnisotropy = 16; }
+    if (!g_vk.sampler_aniso) si.anisotropyEnable = VK_FALSE;
+    si.maxAnisotropy = fminf(si.maxAnisotropy, g_vk.props.limits.maxSamplerAnisotropy);
+    si.minLod = fminf(si.minLod, si.maxLod);
     if (d->compare_mode) {
         si.compareEnable = VK_TRUE;
         si.compareOp = getenv("ODYSSEY_NO_SHADOW") ? VK_COMPARE_OP_ALWAYS : compare_op(d->compare_func);
@@ -1286,6 +1341,7 @@ VkSampler vk_sampler(NvnSamplerDesc *d) {
     }
     pthread_mutex_unlock(&lock);
     d->backend = (void *)s;
+    d->backend_aniso = filter_key;
     return s;
 }
 

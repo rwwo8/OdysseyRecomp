@@ -28,6 +28,7 @@ typedef struct {
     VkPhysicalDevice phys;
     VkDevice dev;
     VkQueue queue;
+    VkQueue present_queue;  // (device.c) a second queue of the family, for the presenter thread; 0: none
     uint32_t qfam;
     VmaAllocator vma;
     VkPhysicalDeviceProperties props;
@@ -35,6 +36,8 @@ typedef struct {
     VkSemaphore timeline;      // value = last completed submission number
     VkCommandPool pool;        // render thread only
     bool custom_border, divisor, host_import, checkpoints;
+    bool storage_write;  // shaderStorageImageWriteWithoutFormat for formatted SUST
+    bool sampler_aniso;
     bool depth_clamp;  // depthClamp enabled (the game's nvnCommandBufferSetDepthClamp; exec.c poly_fill bit 1)
     bool gpl;  // VK_EXT_graphics_pipeline_library with fast linking: shaders compile per program, pipelines link (exec.c)
     bool pbin;  // VK_KHR_pipeline_binary: shader libraries saved as data and created from it (exec.c lib_binary_*)
@@ -72,6 +75,7 @@ void vk_checkpoints_report(void);                              // the last marke
 // Transient GPU-visible memory that lives until the submission it was allocated for completes.
 typedef struct { VkBuffer buf; uint64_t off; void *ptr; } VkSpan;
 VkSpan vk_transient(uint64_t size, uint64_t align);
+VkSpan vk_staging(uint64_t size, uint64_t align);  // (exec.c: texture upload sources, in system memory)
 VkSpan vk_transient_copy(const void *data, uint64_t size, uint64_t align);
 VkSpan vk_readback(uint64_t size);  // host-cached GPU -> CPU staging (read right after the copy completes)
 VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout);
@@ -87,7 +91,8 @@ typedef struct TexBackend {
     VkImageViewType base_type;
     uint32_t width, height, depth, layers, levels, samples;
     VkImageAspectFlags aspect;
-    bool gpu_owned, uploaded, dynamic;
+    bool gpu_owned, uploaded, dynamic, hash_pending;
+    bool storage;  // image was created with VK_IMAGE_USAGE_STORAGE_BIT
     uint64_t data_hash, sample_hash, checked_frame, full_frame;
     uint32_t wgen;  // page write tracking generation at the last upload check (textures.c)
     bool scalable, presented;

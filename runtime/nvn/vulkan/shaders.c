@@ -322,6 +322,7 @@ int vk_reflect(const uint32_t *spv, size_t n, VkBindingInfo *out, int max) {
             else if (w[2] == DEC_BUFFER_BLOCK) flags[w[1]] |= 2;
         } else if ((o == OP_TYPE_IMAGE || o == OP_TYPE_SAMPLER || o == OP_TYPE_SAMPLED_IMAGE || o == OP_TYPE_STRUCT) && wc >= 2 && w[1] < bound) {
             op[w[1]] = o;
+            if (o == OP_TYPE_IMAGE && wc >= 9 && w[7] == 2) flags[w[1]] |= 4;  // Sampled = 2: storage image
         } else if ((o == OP_TYPE_ARRAY || o == OP_TYPE_RUNTIME_ARRAY) && wc >= 3 && w[1] < bound) {
             op[w[1]] = o;
             ref[w[1]] = w[2];
@@ -344,7 +345,7 @@ int vk_reflect(const uint32_t *spv, size_t n, VkBindingInfo *out, int max) {
         VkDescriptorType dt;
         if (t >= bound) continue;
         if (op[t] == OP_TYPE_SAMPLED_IMAGE) dt = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        else if (op[t] == OP_TYPE_IMAGE) dt = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        else if (op[t] == OP_TYPE_IMAGE) dt = flags[t] & 4 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         else if (op[t] == OP_TYPE_SAMPLER) dt = VK_DESCRIPTOR_TYPE_SAMPLER;
         else if (op[t] == OP_TYPE_STRUCT && (sc[id] == SC_STORAGE_BUFFER || (flags[t] & 2))) dt = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         else if (op[t] == OP_TYPE_STRUCT && sc[id] == SC_UNIFORM) dt = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -399,14 +400,43 @@ static const char *builtin_src(const char *name, int *stage) {
                "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
                "}\n";
     }
-    // SMAA 1x (third_party/smaa, runtime/nvn/smaa_data.c): the reference SMAA.hlsl in its GLSL mode, High preset,
+    // FXAA: trace the local luma edge, then reject a wide filter if it crosses the edge.
+    if (!strcmp(name, "fxaa.frag")) {
+        *stage = STAGE_FRAGMENT;
+        return "#version 450\n"
+               "layout(set=0,binding=0) uniform sampler2D t;\n"
+               "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
+               "layout(location=0) out vec4 o;\n"
+               "vec3 tap(vec2 uv) { return textureLod(t, uv, 0.0).rgb; }\n"
+               "float lum(vec3 c) { return dot(c, vec3(0.299,0.587,0.114)); }\n"
+               "void main() {\n"
+               "  vec2 px = pc.a.xy, uv = gl_FragCoord.xy * px;\n"
+               "  vec3 c = tap(uv);\n"
+               "  float nw = lum(tap(uv - px)), se = lum(tap(uv + px));\n"
+               "  float ne = lum(tap(uv + vec2(px.x,-px.y))), sw = lum(tap(uv + vec2(-px.x,px.y)));\n"
+               "  float lo = min(lum(c), min(min(nw,ne),min(sw,se)));\n"
+               "  float hi = max(lum(c), max(max(nw,ne),max(sw,se)));\n"
+               "  if (hi - lo < max(0.03125, hi * 0.125)) { o = vec4(c,1); return; }\n"
+               "  vec2 dir = vec2((sw+se)-(nw+ne), (nw+sw)-(ne+se));\n"
+               "  float reduce = max((nw+ne+sw+se) / 32.0, 1.0 / 128.0);\n"
+               "  dir = px * clamp(dir / (min(abs(dir.x),abs(dir.y)) + reduce), -8.0, 8.0);\n"
+               "  vec3 a = 0.5 * (tap(uv-dir/6.0) + tap(uv+dir/6.0));\n"
+               "  vec3 b = 0.5 * a + 0.25 * (tap(uv-dir*0.5) + tap(uv+dir*0.5));\n"
+               "  o = vec4(lum(b) < lo || lum(b) > hi ? a : b, 1.0);\n"
+               "}\n";
+    }
+    // SMAA 1x (third_party/smaa, runtime/nvn/smaa_data.c): the reference SMAA.hlsl in its GLSL mode,
     // with an entry point per pass. a = SMAA_RT_METRICS (1 / size, size). The vertex-stage offset helpers run per
     // pixel here. Luma edges (t0 = colour) -> blending weights (t0 = edges, t1 = area, t2 = search) -> neighbourhood
     // blending (t0 = colour, t1 = weights). Vulkan's texture origin is top-left, as SMAA expects (no flips).
     if (!strncmp(name, "smaa_", 5)) {
         *stage = STAGE_FRAGMENT;
-        static char *src[3];
-        int k = !strcmp(name, "smaa_edge.frag") ? 0 : !strcmp(name, "smaa_weight.frag") ? 1 : !strcmp(name, "smaa_blend.frag") ? 2 : -1;
+        static char *sources[3][3];
+        const char *pass = name + 5;
+        int preset = !strncmp(pass, "low_", 4) ? 1 : !strncmp(pass, "ultra_", 6) ? 2 : 0;
+        pass += preset == 1 ? 4 : preset == 2 ? 6 : 0;
+        char **src = sources[preset];
+        int k = !strcmp(pass, "edge.frag") ? 0 : !strcmp(pass, "weight.frag") ? 1 : !strcmp(pass, "blend.frag") ? 2 : -1;
         if (k < 0) return NULL;
         if (!src[k]) {
             extern const char smaa_hlsl_src[];
@@ -414,8 +444,8 @@ static const char *builtin_src(const char *name, int *stage) {
                 "#version 450\n"
                 "layout(push_constant) uniform P { vec4 a; vec4 b; } pc;\n"
                 "#define SMAA_RT_METRICS pc.a\n"
-                "#define SMAA_GLSL_4\n"
-                "#define SMAA_PRESET_HIGH\n";
+                "#define SMAA_GLSL_4\n";
+            static const char *const quality[] = {"#define SMAA_PRESET_HIGH\n", "#define SMAA_PRESET_LOW\n", "#define SMAA_PRESET_ULTRA\n"};
             static const char *mains[3] = {
                 "layout(set = 0, binding = 0) uniform sampler2D t0;\n"
                 "layout(location = 0) out vec4 o;\n"
@@ -444,9 +474,9 @@ static const char *builtin_src(const char *name, int *stage) {
                 "  SMAANeighborhoodBlendingVS(uv, off);\n"
                 "  o = vec4(SMAANeighborhoodBlendingPS(uv, off, t0, t1).rgb, 1.0);\n"
                 "}\n"};
-            size_t n = strlen(head) + strlen(smaa_hlsl_src) + strlen(mains[k]) + 1;
+            size_t n = strlen(head) + strlen(quality[preset]) + strlen(smaa_hlsl_src) + strlen(mains[k]) + 1;
             src[k] = malloc(n);
-            snprintf(src[k], n, "%s%s%s", head, smaa_hlsl_src, mains[k]);
+            snprintf(src[k], n, "%s%s%s%s", head, quality[preset], smaa_hlsl_src, mains[k]);
         }
         return src[k];
     }
@@ -521,10 +551,7 @@ static const char *builtin_src(const char *name, int *stage) {
                "  o = vec4(min(mx, max(mn, ac / aw)), 1.0);\n"
                "}\n";
     }
-    // FSR 1 RCAS: contrast-adaptive sharpening of the EASU output (same size). a.x = sharpness (exp2(-stops)),
-    // b.xy = image size. The lobe is limited so the result stays inside the neighbours' range; noise is damped.
-    // Video tab "Brightness" / "Color saturation" (exec.c post_process): a = (1 / gamma, saturation), b = (w, h). The
-    // image is gamma-encoded: a power curve lifts or lowers the middle tones and keeps black and white where they are.
+    // Picture controls share a single display-space pass. Tone curves taper to zero at black and white.
     if (!strcmp(name, "grade.frag")) {
         *stage = STAGE_FRAGMENT;
         return "#version 450\n"
@@ -535,9 +562,15 @@ static const char *builtin_src(const char *name, int *stage) {
                "  vec3 c = texelFetch(t, clamp(ivec2(gl_FragCoord.xy), ivec2(0), ivec2(pc.b.xy) - 1), 0).rgb;\n"
                "  c = pow(max(c, vec3(0.0)), vec3(pc.a.x));\n"
                "  float l = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+               "  float range = l * (1.0 - l);\n"
+               "  float tone = mix(pc.b.z, pc.b.w, smoothstep(0.15,0.85,l));\n"
+               "  c += range * (tone + pc.a.w * vec3(0.45,0.0,-0.45));\n"
+               "  c += (pc.a.z - 1.0) * 4.0 * range * (l - 0.5);\n"
+               "  l = dot(c, vec3(0.2126,0.7152,0.0722));\n"
                "  o = vec4(clamp(mix(vec3(l), c, pc.a.y), 0.0, 1.0), 1.0);\n"
                "}\n";
     }
+    // FSR 1 RCAS. a.x = exp2(-stops), b.xy = image size.
     if (!strcmp(name, "rcas.frag")) {
         *stage = STAGE_FRAGMENT;
         return "#version 450\n"

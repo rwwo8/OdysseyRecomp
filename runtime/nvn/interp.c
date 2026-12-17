@@ -229,6 +229,32 @@ static float draw_distance(const DrawRec *d, const DrawRec *p) {
     }
     return dist + material_distance(d, p);
 }
+// A single fast joint (the Odyssey in flight) can cross the cut
+// distance while the rest of the rig moves smoothly. Keep the camera, hull,
+// decals and shadow passes on the same timeline. Only relax the cut for a
+// palette of 3x4 transforms with a stable root and exactly one outlier.
+static bool isolated_joint_motion(const float *a, const float *b, uint32_t nf, float cut) {
+    if (nf < 8 * 12 || nf % 12) return false;
+    unsigned outliers = 0;
+    for (uint32_t i = 0; i < nf; i += 12) {
+        bool fast = false;
+        for (uint32_t r = i; r < i + 12; r += 4) {
+            float aa = 0, bb = 0;
+            for (uint32_t j = r; j < r + 3; j++) {
+                aa += a[j] * a[j];
+                bb += b[j] * b[j];
+            }
+            // Some hidden joints are scaled down to 0.01.
+            if (!(aa > 0 && aa <= 4 && bb > 0 && bb <= 4)) return false;
+            float x = a[r + 3], y = b[r + 3];
+            if (!blendable(x, y)) return false;
+            if (fabsf(y - x) > cut + 0.05f * fmaxf(fabsf(x), fabsf(y))) fast = true;
+        }
+        if (fast && (!i || ++outliers > 1)) return false;
+    }
+    return outliers == 1;
+}
+
 // The largest per-object element change between two draws: past the cut distance they are not one object that moved
 // but one that left and one that appeared (Dusklight, RT64: no match - drawn as it is, never blended with another).
 static float draw_maxdiff(const DrawRec *d, const DrawRec *p) {
@@ -238,8 +264,10 @@ static float draw_maxdiff(const DrawRec *d, const DrawRec *p) {
         if (cc->stage != 0 || cc->slot < 2 || pc->stage != cc->stage || pc->slot != cc->slot || pc->size != cc->size) continue;
         const float *a = (const float *)(prev->bytes + pc->off), *b = (const float *)(cur->bytes + cc->off);
         if (!memcmp(a, b, cc->used)) continue;
+        float block = 0;
         for (uint32_t q = 0; q < cc->used / 4; q++)
-            if (blendable(a[q], b[q])) { float dd = fabsf(b[q] - a[q]) - 0.05f * fmaxf(fabsf(a[q]), fabsf(b[q])); if (dd > m) m = dd; }
+            if (blendable(a[q], b[q])) { float dd = fabsf(b[q] - a[q]) - 0.05f * fmaxf(fabsf(a[q]), fabsf(b[q])); if (dd > block) block = dd; }
+        if (block > m && !(block > cut_threshold() && isolated_joint_motion(a, b, cc->used / 4, cut_threshold()))) m = block;
     }
     return m;
 }
@@ -310,7 +338,11 @@ static void uses_build(void) {
         }
     }
 }
-static bool few_uses(const CbRec *c) {
+static bool object_copy(const CbRec *c) {
+    // The same vertex skinning palette can drive dozens of depth and colour
+    // draws. If one has no partner, all passes must use the current pose.
+    // Otherwise depth rejects the blended face (Cloud Kingdom, camera turn).
+    if (c->stage == 0 && c->slot == 3 && c->size >= 96 && c->size % 48 == 0) return true;
     uint32_t h = (c->off * 0x9E3779B1u) >> (32 - UBITS);
     for (int k = 0; k < 64 && cb_uses[h].off; k++, h = (h + 1) & ((1 << UBITS) - 1))
         if (cb_uses[h].off == c->off + 1) return cb_uses[h].n <= 6;
@@ -954,6 +986,7 @@ bool interp_frame_begin(InterpFrame *f) {
             float pm = pc->maxd >= 0 ? pc->maxd : moves_get(prev, pc->off), cj = cc->slot <= 1 ? 3 * cut : cut;
             if (pm < 0 && cc->slot <= 1) pm = cls_get(prev, pc);
             bool jump = far && maxd > cj && (pm < 0 || maxd > 2.5f * pm + cj);
+            if (jump && cc->stage == 0 && cc->slot >= 2 && isolated_joint_motion(a, b, cc->used / 4, cut)) jump = false;
             q = jq;
             cc->snap = jump;
             if (jump) {
@@ -1036,7 +1069,7 @@ bool interp_frame_begin(InterpFrame *f) {
                         CB_KEY(cc, key);
                         for (uint32_t s = (uint32_t)(key >> (64 - SBITS)), k = 0; k < 64 && smap[s].key; k++, s = (s + 1) & ((1 << SBITS) - 1))
                             if (smap[s].key == key) { cc->prev_off = smap[s].prev_off, cc->prev2_off = smap[s].prev2_off, cc->snap = 0; break; }
-                    } else if (nsn < (1u << SBITS) / 2 && few_uses(cc)) {
+                    } else if (nsn < (1u << SBITS) / 2 && object_copy(cc)) {
                         while (snapped[h] && snapped[h] != cc->off + 1) h = (h + 1) & ((1 << SBITS) - 1);
                         if (!snapped[h]) snapped[h] = cc->off + 1, nsn++;
                     }
@@ -1062,7 +1095,7 @@ bool interp_frame_begin(InterpFrame *f) {
                     CbRec *cc = &cur->cbs[d->first_cb + i];
                     if (cc->stage > 1 || cc->slot < 2 || cc->prev_off < 0) continue;
                     if (!cc->snap) cc->snap = 1, s_class_snaps++, grew = true;
-                    if (nsn >= (1u << SBITS) / 2 || !few_uses(cc)) continue;
+                    if (nsn >= (1u << SBITS) / 2 || !object_copy(cc)) continue;
                     uint32_t h = (cc->off * 0x9E3779B1u) >> (32 - SBITS);
                     while (snapped[h] && snapped[h] != cc->off + 1) h = (h + 1) & ((1 << SBITS) - 1);
                     if (!snapped[h]) snapped[h] = cc->off + 1, nsn++, grew = true;

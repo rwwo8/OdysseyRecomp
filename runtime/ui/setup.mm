@@ -6,6 +6,7 @@
 #include <SDL3/SDL.h>
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -18,7 +19,10 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/statvfs.h>
+#include <unistd.h>
 #endif
 
 #include "imgui.h"
@@ -55,20 +59,105 @@ SDL_Window *ui_window(void);
 // ------------------------------------------------------------------ files
 static bool file_exists(const std::string &p) {
     struct stat st;
-    return stat(p.c_str(), &st) == 0;
+    return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
 }
 static bool is_dir(const std::string &p) {
     struct stat st;
     return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
-static bool data_there(const std::string &root) {  // the RomFS image, or (a source checkout) the folder main.c makes it from
-    return file_exists(root + "/romfs.bin") || is_dir(root + "/romfs/StageData");
+static uint64_t read_le64(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; i--) v = (v << 8) | p[i];
+    return v;
+}
+
+static bool romfs_image_ready(const std::string &p) {
+    FILE *f = fopen(p.c_str(), "rb");
+    if (!f) return false;
+    uint8_t hdr[0x50];
+    struct stat st;
+    bool ok = fread(hdr, 1, sizeof hdr, f) == sizeof hdr && stat(p.c_str(), &st) == 0 && st.st_size >= 4500000000ll;
+    fclose(f);
+    if (!ok) return false;
+    uint64_t h[10];
+    for (int i = 0; i < 10; i++) h[i] = read_le64(hdr + 8 * i);
+    uint64_t size = (uint64_t)st.st_size;
+    return h[0] == 0x50 && h[9] == 0x200 && h[1] >= 4500000000ull && h[1] <= size && h[2] <= size - h[1] &&
+           h[2] && h[4] >= 0x18 && h[6] && h[8] >= 0x20 && !((h[1] | h[4] | h[8]) & 3) &&
+           !(h[2] & 3) && h[3] == h[1] + h[2] && h[4] <= size - h[3] && h[5] == h[3] + h[4] &&
+           h[6] <= size - h[5] && !(h[6] & 3) && h[7] == h[5] + h[6] && h[8] == size - h[7];
+}
+
+static bool missing(const std::string &p) {
+    struct stat st;
+    return stat(p.c_str(), &st) != 0 && errno == ENOENT;
+}
+
+static bool data_there(const std::string &root) {
+    if (!file_exists(root + "/exefs/sdk") || loader_peek_game((root + "/exefs/main").c_str()) != GAME_ODYSSEY)
+        return false;
+    // main.c only builds from a source checkout if the image is absent.
+    if (!missing(root + "/romfs.bin")) return romfs_image_ready(root + "/romfs.bin");
+    return is_dir(root + "/romfs/StageData") && is_dir(root + "/romfs/SystemData") &&
+           romfs_dir_bytes((root + "/romfs").c_str()) >= 4500000000ull;
+}
+
+// Don't mistake another running setup for one that was interrupted.
+struct SetupLock {
+#ifdef _WIN32
+    HANDLE mutex = CreateMutexA(NULL, FALSE, "Local\\OdysseyRecompSetup");
+    bool locked = mutex && GetLastError() != ERROR_ALREADY_EXISTS;
+    ~SetupLock() { if (mutex) CloseHandle(mutex); }
+#else
+    int fd = open(".", O_RDONLY | O_CLOEXEC);
+    bool locked = fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0;
+    ~SetupLock() { if (fd >= 0) close(fd); }
+#endif
+};
+
+static const char *const install_files[] = {"exefs", "romfs", "romfs.bin", GAMELIB_NAME, GAMELIB_NAME ".id", NULL};
+
+static bool move_entry(const std::string &from, const std::string &to) {
+    return missing(to) && rename(from.c_str(), to.c_str()) == 0;
+}
+
+// The backup directory is the journal. A missing staged entry has already moved into place.
+// Moving it back first makes rollback restartable even if interrupted a second time.
+static bool install_fileset(const std::string &root, bool code_only, bool recover) {
+    const std::string work = root + "/.gamebuild", stage = work + "/new";
+    const std::string old = work + (code_only ? "/old-code" : "/old");
+    if (recover && missing(old)) return true;
+    if (!rt_game_file_ok(root.c_str(), ".gamebuild") || !is_dir(stage) ||
+        rt_is_link(stage.c_str()) || rt_is_link(old.c_str())) return false;
+    const char *const *first = install_files + (code_only ? 3 : 0);
+    for (auto p = first; *p; ++p) {
+        std::string next = stage + "/" + *p;
+        if (!rt_game_file_ok(root.c_str(), *p) || rt_is_link(next.c_str()) ||
+            rt_is_link((old + "/" + *p).c_str()) || (!recover && missing(next))) return false;
+    }
+    if (recover ? !is_dir(old) : mkdir(old.c_str(), 0755) != 0) return false;
+    for (auto p = first; *p; ++p) {
+        std::string live = root + "/" + *p, next = stage + "/" + *p, prev = old + "/" + *p;
+        if (recover) {
+            if (missing(next) && !move_entry(live, next)) return false;
+            if (!missing(prev) && !move_entry(prev, live)) return false;
+        } else {
+            if (!missing(live) && !move_entry(live, prev)) return false;
+            if (!move_entry(next, live)) return false;
+        }
+    }
+    if (!recover && (!data_there(root) || !gamelib_present(root.c_str()))) return false;
+    return move_entry(old, work + "/done");
+}
+
+static bool recover_setup(const std::string &root) {
+    return install_fileset(root, false, true) && install_fileset(root, true, true);
 }
 
 bool setup_ready(const char *root) {
-    std::string r = root;
-    return loader_peek_game((r + "/exefs/main").c_str()) == GAME_ODYSSEY && data_there(r) && gamelib_present(root);
+    SetupLock lock;
+    return lock.locked && recover_setup(root) && data_there(root) && gamelib_present(root);
 }
 
 // exefs: the folder with main and main.npdm; romfs: the folder with StageData and SystemData (the game's data root).
@@ -121,6 +210,8 @@ static double free_gb(const char *dir) {  // < 0: unknown
 }
 
 static std::string lower_slashes(std::string s) {  // (comparing folders: one separator, one case on Windows)
+    char absolute[PATH_MAX];
+    if (realpath(s.c_str(), absolute)) s = absolute;
     for (auto &c : s) {
         if (c == '\\') c = '/';
 #ifdef _WIN32
@@ -129,6 +220,10 @@ static std::string lower_slashes(std::string s) {  // (comparing folders: one se
     }
     while (s.size() > 1 && s.back() == '/') s.pop_back();
     return s;
+}
+
+static bool path_inside(const std::string &path, const std::string &root) {
+    return path.size() > root.size() && path.compare(0, root.size(), root) == 0 && path[root.size()] == '/';
 }
 
 // ------------------------------------------------------------------ the work (its own thread)
@@ -154,7 +249,7 @@ static void set_step(const char *s) {
 
 enum { FAIL_NOT_FOUND, FAIL_PACKAGED, FAIL_VERSION, FAIL_INCOMPLETE, FAIL_SPACE, FAIL_COPY, FAIL_BUILDER, FAIL_BUILD,
        FAIL_ACCESS, FAIL_ROMFS };
-static void fail(int k, double need_gb = 0) {
+static bool fail(int k, double need_gb = 0) {
     static const char *const head[] = {"No game files found in that folder", "Those files can't be used",
                                        "Wrong version of the game", "Game files incomplete", "Not enough free space",
                                        "Setup didn't finish", "The game code builder is missing",
@@ -195,7 +290,7 @@ static void fail(int k, double need_gb = 0) {
     g_fail_hint = h;
     pthread_mutex_unlock(&g_lock);
     LOG("[setup] failed: %s\n", head[k]);
-    g_state = ST_FAILED;
+    return false;
 }
 
 static void data_progress(uint64_t done, uint64_t total) {  // the RomFS image: the first fifth of the bar
@@ -207,16 +302,39 @@ static void code_progress(double f, const char *step) {  // the game code: the r
     if (step != last) last = step, set_step(step);
 }
 
-static void *work(void *) {
+struct SetupStage {
+    std::string root;
+    std::string work = root + "/.gamebuild";
+    std::string next = work + "/new";
+    bool created = false;
+    bool prepare() {
+        if (root == "extracted" && mkdir(root.c_str(), 0755) && errno != EEXIST) return false;
+        if (!rt_remove_game_file(root.c_str(), ".gamebuild")) return false;
+        created = mkdir(work.c_str(), 0755) == 0;
+        return created && mkdir(next.c_str(), 0755) == 0;
+    }
+    ~SetupStage() {
+        if (created && !getenv("ODYSSEY_KEEP_GAMEBUILD") && missing(work + "/old") && missing(work + "/old-code"))
+            rt_remove_game_file(root.c_str(), ".gamebuild");
+    }
+};
+
+static bool run_setup() {
     std::string root = g_root, src;
     pthread_mutex_lock(&g_lock);
     src = g_pick;
     pthread_mutex_unlock(&g_lock);
     g_frac = 0;
     g_t0 = plat_now_ns();
-    if (!gamebuild_available()) { fail(FAIL_BUILDER); return NULL; }
-    if (!g_code_only) {
+    SetupLock lock;
+    if (!lock.locked || !recover_setup(root)) return fail(FAIL_COPY);
+    SetupStage stage{root};
+    if (!gamebuild_available()) return fail(FAIL_BUILDER);
+    bool code_only = g_code_only;
+    if (!code_only) {
         set_step("Looking for the game files...");
+        std::string mine = lower_slashes(root);
+        if (lower_slashes(src) == mine && data_there(root)) { code_only = true; goto build; }
         std::string exefs, romfs;
         bool packaged = false;
         g_scan_errno = 0;
@@ -224,62 +342,68 @@ static void *work(void *) {
         LOG("[setup] exefs: %s, romfs: %s%s\n", exefs.empty() ? "(none)" : exefs.c_str(), romfs.empty() ? "(none)" : romfs.c_str(),
             packaged ? " (a game package is there)" : "");
         if (exefs.empty() || romfs.empty()) {
-            fail(packaged ? FAIL_PACKAGED : g_scan_errno == EPERM || g_scan_errno == EACCES ? FAIL_ACCESS : FAIL_NOT_FOUND);
-            return NULL;
+            return fail(packaged ? FAIL_PACKAGED : g_scan_errno == EPERM || g_scan_errno == EACCES ? FAIL_ACCESS : FAIL_NOT_FOUND);
         }
-        if (loader_peek_game((exefs + "/main").c_str()) != GAME_ODYSSEY) { fail(FAIL_VERSION); return NULL; }
-        if (!file_exists(exefs + "/sdk")) { fail(FAIL_INCOMPLETE); return NULL; }
+        if (loader_peek_game((exefs + "/main").c_str()) != GAME_ODYSSEY) return fail(FAIL_VERSION);
+        if (!file_exists(exefs + "/sdk")) return fail(FAIL_INCOMPLETE);
         // The picked folder is our own copy (after an update a player picked the game files the setup had made - and was
         // told "No game files found", GitHub #18): it isn't copied onto itself, the game code is made again from it.
-        std::string mine = lower_slashes(std::string(rt_data_root()) + "/" + root);
         std::string pe = lower_slashes(exefs), pr = lower_slashes(romfs);
-        bool own = !pe.compare(0, mine.size(), mine) || !pr.compare(0, mine.size(), mine);
-        if (own && data_there(root) && file_exists(root + "/exefs/main")) {
+        bool own = path_inside(pe, mine) || path_inside(pr, mine) || pe == mine || pr == mine;
+        if (pe == mine + "/exefs" && pr == mine + "/romfs" && data_there(root)) {
             LOG("[setup] the picked folder is the copy set up before: the game code is made again from it\n");
+            code_only = true;
             goto build;
         }
-        if (own) { fail(FAIL_NOT_FOUND); return NULL; }
+        if (own || path_inside(mine, pe) || path_inside(mine, pr)) return fail(FAIL_NOT_FOUND);
+        if (!stage.prepare()) return fail(FAIL_COPY);
         uint64_t rbytes = romfs_dir_bytes(romfs.c_str());
         double need = (double)rbytes / 1e9 + 1.5, have = free_gb(rt_data_root());  // (+ the game code while it builds)
         LOG("[setup] exefs %s, romfs %s (%.1f GB); %.1f GB free here\n", exefs.c_str(), romfs.c_str(), rbytes / 1e9, have);
         // (1.0.0's is 5.2 GB; a player chose an update's, 1.2 GB, and the game stopped at boot: services/fs.c)
-        if (rbytes < 4500000000ull) { fail(FAIL_ROMFS, rbytes / 1e9); return NULL; }
-        if (have >= 0 && have < need) { fail(FAIL_SPACE, need); return NULL; }
-        rt_remove_game_files(root.c_str());  // (an earlier or interrupted setup's; removes the folder too)
-        mkdir(root.c_str(), 0755);
+        if (rbytes < 4500000000ull) return fail(FAIL_ROMFS, rbytes / 1e9);
+        if (have >= 0 && have < need) return fail(FAIL_SPACE, need);
         set_step("Copying the game files...");
-        if (!romfs_copy_tree(exefs.c_str(), (root + "/exefs").c_str(), NULL)) { fail(FAIL_COPY); return NULL; }
+        if (!romfs_copy_tree(exefs.c_str(), (stage.next + "/exefs").c_str(), NULL)) return fail(FAIL_COPY);
         // the videos (227 MB): the movie player opens them as files (hle/movie.c), not from the RomFS image - without
         // them the first tutorial clip (after Cappy) crashed the game's decoder thread
-        mkdir((root + "/romfs").c_str(), 0755);
-        if (is_dir(romfs + "/MovieData") &&
-            !romfs_copy_tree((romfs + "/MovieData").c_str(), (root + "/romfs/MovieData").c_str(), NULL)) {
-            fail(FAIL_COPY);
-            return NULL;
+        if (mkdir((stage.next + "/romfs").c_str(), 0755) != 0 ||
+            (is_dir(romfs + "/MovieData") &&
+             !romfs_copy_tree((romfs + "/MovieData").c_str(), (stage.next + "/romfs/MovieData").c_str(), NULL))) {
+            return fail(FAIL_COPY);
         }
         set_step("Building the game data...");
         char why[256] = "";
-        if (!romfs_build(romfs.c_str(), (root + "/romfs.bin").c_str(), data_progress, why, sizeof why)) {
+        if (!romfs_build(romfs.c_str(), (stage.next + "/romfs.bin").c_str(), data_progress, why, sizeof why)) {
             LOG("[setup] RomFS image: %s\n", why);
-            fail(FAIL_COPY);
-            return NULL;
+            return fail(FAIL_COPY);
         }
         g_frac = 0.2f;
     }
 build:
+    const std::string &input = code_only ? root : stage.next;
+    if (!data_there(input)) return fail(FAIL_INCOMPLETE);
+    if (code_only && !stage.prepare()) return fail(FAIL_COPY);
     set_step("Recompiling the game code...");
-    int cores = SDL_GetNumLogicalCPUCores(), ram_gb = SDL_GetSystemRAM() / 1024;
+    int cores = plat_available_cpus(SDL_GetNumLogicalCPUCores()), ram_gb = SDL_GetSystemRAM() / 1024;
     GameBuildOpts o = {code_progress, cores < ram_gb - 2 ? cores : ram_gb - 2 > 1 ? ram_gb - 2 : 1};
     char why[256] = "";
-    if (!gamebuild_run(root.c_str(), &o, why, sizeof why)) {
+    if (!gamebuild_run(input.c_str(), stage.next.c_str(), &o, why, sizeof why)) {
         LOG("[setup] game code: %s\n", why);
-        fail(FAIL_BUILD);
-        return NULL;
+        return fail(FAIL_BUILD);
     }
-    if (!setup_ready(root.c_str())) { fail(FAIL_INCOMPLETE); return NULL; }
+    if (!install_fileset(root, code_only, false)) {
+        if (!recover_setup(root)) LOG("[setup] rollback pending, keeping backup for the next start\n");
+        return fail(FAIL_COPY);
+    }
     LOG("[setup] done in %.0fs\n", (double)(plat_now_ns() - g_t0) / 1e9);
     g_frac = 1;
-    g_state = ST_DONE;
+    return true;
+}
+
+static void *work(void *) {
+    // Publish the result only after the staging directory is cleaned up and the lock released.
+    g_state = run_setup() ? ST_DONE : ST_FAILED;
     return NULL;
 }
 
@@ -287,7 +411,7 @@ static void start_work(void) {
     g_state = ST_BUSY;
     pthread_t th;
     if (pthread_create(&th, NULL, work, NULL) == 0) pthread_detach(th);
-    else fail(FAIL_COPY);
+    else { fail(FAIL_COPY); g_state = ST_FAILED; }
 }
 
 // RecompLauncher (recomplauncher.com/sdk, "prepare"): the store runs this on its own setup screen after it has checked
@@ -295,7 +419,7 @@ static void start_work(void) {
 int setup_headless(const char *root, const char *game) {
     g_root = root;
     pthread_mutex_lock(&g_lock);
-    g_pick = game;
+    g_pick = game ? game : "";
     pthread_mutex_unlock(&g_lock);
     g_code_only = false;
     g_mode = SETUP_FIRST;
@@ -308,7 +432,7 @@ int setup_headless(const char *root, const char *game) {
         fflush(stdout);
         return 0;
     }
-    if (loader_peek_game((r + "/exefs/main").c_str()) == GAME_ODYSSEY && data_there(r)) g_code_only = true;
+    if (data_there(r)) g_code_only = true;
     else if (!game || !game[0]) {  // (run again by the launcher without the copy, and the install has none: ask for it)
         LOG("[setup] without a window (--setup): no copy given and none in %s\n", root);
         printf("error The game files are needed again. Pick your Super Mario Odyssey 1.0.0 folder (exefs and romfs).\n");
@@ -316,7 +440,7 @@ int setup_headless(const char *root, const char *game) {
         return 2;
     }
     g_state = ST_BUSY;
-    LOG("[setup] without a window (--setup): %s%s\n", game, g_code_only ? " (the game code only: the files are there)" : "");
+    LOG("[setup] without a window (--setup): %s%s\n", g_pick.c_str(), g_code_only ? " (the game code only: the files are there)" : "");
     pthread_t th;
     if (pthread_create(&th, NULL, work, NULL) != 0) { printf("error Setup didn't start\n"); fflush(stdout); return 2; }
     std::string last;
@@ -499,8 +623,7 @@ bool setup_run_mode(const char *root, int mode) {
     SDL_Window *w = ui_window();
     std::string r = root;
     LOG("[setup] data root %s, game files %s\n", rt_data_root(), root);
-    if (mode == SETUP_REBUILD || (mode == SETUP_FIRST && loader_peek_game((r + "/exefs/main").c_str()) == GAME_ODYSSEY &&
-                                  data_there(r))) {
+    if (mode == SETUP_REBUILD || (mode == SETUP_FIRST && data_there(r))) {
         g_code_only = true;  // a new version of the app (or Rebuild): the files are there, the game code is made again
         start_work();
     }

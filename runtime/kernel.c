@@ -57,10 +57,15 @@ uint32_t kernel_new_handle(KObject *o) {
 }
 
 static void handle_close(uint32_t h) {
+    pthread_mutex_lock(&g_klock);
     KObject *o = handle_get(h);
-    if (!o || h == PSEUDO_THREAD) return;
-    handles[h - 0x100] = NULL;
-    o->refs--;
+    bool last = false;
+    if (o && h != PSEUDO_THREAD) {
+        handles[h - 0x100] = NULL;
+        last = --o->refs == 0 && o->type == KOBJ_SESSION;
+    }
+    pthread_mutex_unlock(&g_klock);
+    if (last) ipc_session_destroy(o);
 }
 
 // Threads blocked in WaitSynchronization; object signals wake only these (caller holds g_klock).
@@ -861,9 +866,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         break;
     }
     case 0x16:  // CloseHandle
-        pthread_mutex_lock(&g_klock);
         handle_close((uint32_t)x[0]);
-        pthread_mutex_unlock(&g_klock);
         x[0] = R_OK;
         break;
     case 0x18: {  // WaitSynchronization(_, handles, count, timeout)
@@ -1002,6 +1005,9 @@ void kernel_stop_threads(void (*idle)(void)) {
 // Reboot, step 2 (threads stopped): a fresh kernel. Kernel objects are leaked rather than freed: host statics
 // can still point at some (vi.c's vsync event, signalled by its host timer thread).
 void kernel_reset(void) {
+    // Session-owned files and directories can be released once the guest threads stop.
+    for (int i = 1; i < MAX_HANDLES; i++)
+        if (handles[i] && handles[i]->type == KOBJ_SESSION) handle_close(0x100 + i);
     pthread_mutex_lock(&g_klock);
     for (KThread *t = g_threads, *next; t; t = next) {
         next = t->anext;

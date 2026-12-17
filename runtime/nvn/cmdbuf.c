@@ -809,6 +809,8 @@ NVN(nvnCommandBufferFenceSync) {
     // work executes at submit time, so the sync is satisfied once this list has run
     Snap s = snap_args(c, "pii");
     record(c, CMD_FENCE_SYNC, 0, &s);
+    extern void nvn_sync_list_fence(uint64_t guest);
+    nvn_sync_list_fence(A(1));  // (objects.c: a wait on it drains the render queue)
 }
 PLAIN(nvnCommandBufferWaitSync, CMD_WAIT_SYNC, "p")
 PLAIN(nvnCommandBufferBarrier, CMD_BARRIER, "i")

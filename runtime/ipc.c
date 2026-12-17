@@ -1,3 +1,4 @@
+#include <pthread.h>
 // IPC message parsing/serialization and session management.
 #include <stdlib.h>
 #include <string.h>
@@ -42,20 +43,52 @@ Service *service_lookup(const char *name) {
 
 void ipc_return_object(IpcResp *resp, Service *s) { resp->objects[resp->nobjects++] = s; }
 
-static uint32_t session_new(Service *s) {
+// A domain's object table: guest threads on several cores open and close objects at once.
+static pthread_mutex_t dom_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint32_t session_new(Service *s, Domain *domain) {
     KSession *k = calloc(1, sizeof *k);
     k->obj.type = KOBJ_SESSION;
     k->svc = s;
+    k->domain = domain;
+    pthread_mutex_lock(&dom_lock);
+    if (domain) domain->sessions++;
     s->refs++;
+    pthread_mutex_unlock(&dom_lock);
     return kernel_new_handle(&k->obj);
 }
 
+static void service_discard(Service *s) {
+    if (!s) return;
+    if (s->on_close) s->on_close(s);
+    free((void *)s->name);
+    free(s);
+}
+
 static void service_release(Service *s) {
-    if (s && --s->refs == 0 && s->on_close) s->on_close(s);
+    if (!s) return;
+    pthread_mutex_lock(&dom_lock);
+    bool last = --s->refs == 0;
+    pthread_mutex_unlock(&dom_lock);
+    if (last) service_discard(s);
+}
+
+void ipc_session_destroy(KObject *o) {
+    KSession *sess = (KSession *)o;
+    Domain *domain = sess->domain;
+    pthread_mutex_lock(&dom_lock);
+    bool last = domain && --domain->sessions == 0;
+    pthread_mutex_unlock(&dom_lock);
+    if (last) {
+        for (int i = 1; i < 256; ++i) service_release(domain->objs[i]);
+        free(domain);
+    }
+    service_release(sess->svc);
+    free(sess);
 }
 
 uint32_t ipc_connect_named_port(const char *name) {
-    if (!strcmp(name, "sm:")) return session_new(service_lookup("sm:"));
+    if (!strcmp(name, "sm:")) return session_new(service_lookup("sm:"), NULL);
     LOG("[ipc] ConnectToNamedPort('%s') unsupported\n", name);
     return 0;
 }
@@ -83,13 +116,30 @@ static uint64_t buf_addr(const uint32_t *w) {
     return w[1] | ((uint64_t)(w[2] >> 28) << 32) | ((uint64_t)((w[2] >> 2) & 7) << 36);
 }
 
+static int session_request(Cpu *c, uint32_t handle, KSession *sess);
+
 int ipc_handle_request(Cpu *c, uint32_t handle) {
+    pthread_mutex_lock(&g_klock);
     KObject *o = handle_get(handle);
     if (!o || o->type != KOBJ_SESSION) {
+        pthread_mutex_unlock(&g_klock);
         LOG("[ipc] SendSyncRequest on bad handle %x\n", handle);
         return 0xE401;
     }
-    KSession *sess = (KSession *)o;
+    o->refs++;
+    pthread_mutex_unlock(&g_klock);
+    int result = session_request(c, handle, (KSession *)o);
+    pthread_mutex_lock(&g_klock);
+    bool last = --o->refs == 0;
+    pthread_mutex_unlock(&g_klock);
+    if (last) ipc_session_destroy(o);
+    return result;
+}
+
+static int session_request(Cpu *c, uint32_t handle, KSession *sess) {
+    pthread_mutex_lock(&dom_lock);
+    Domain *domain = sess->domain;
+    pthread_mutex_unlock(&dom_lock);
     uint32_t *msg = (uint32_t *)(uintptr_t)c->tpidrro;
     IpcReq req = {0};
     IpcResp resp = {0};
@@ -136,13 +186,13 @@ int ipc_handle_request(Cpu *c, uint32_t handle) {
 
     if (req.type == 2) {  // close
         LOG("[ipc] close session %s (handle %x)\n", sess->svc->name, handle);
-        if (!sess->domain) service_release(sess->svc);  // (a domain's objects stay: closed one by one)
+        // CloseHandle drops the session reference even if no close message was sent.
         return 0;
     }
     uint8_t *payload = (uint8_t *)aligned;
     bool dom = false;  // response is domain-wrapped
     if (req.type == 4 || req.type == 6) {
-        if (sess->domain) {
+        if (domain) {
             dom = true;
             uint8_t dcmd = payload[0];
             uint8_t nin = payload[1];
@@ -150,8 +200,10 @@ int ipc_handle_request(Cpu *c, uint32_t handle) {
             req.domain_obj = *(uint32_t *)(payload + 4);
             if (dcmd == 2) {  // close object
                 if (req.domain_obj < 256) {
-                    Service *o = sess->domain->objs[req.domain_obj];
-                    sess->domain->objs[req.domain_obj] = NULL;
+                    pthread_mutex_lock(&dom_lock);
+                    Service *o = domain->objs[req.domain_obj];
+                    domain->objs[req.domain_obj] = NULL;
+                    pthread_mutex_unlock(&dom_lock);
                     service_release(o);
                 }
                 goto write_response;
@@ -161,7 +213,7 @@ int ipc_handle_request(Cpu *c, uint32_t handle) {
             payload += 16;
         }
         if (memcmp(payload, "SFCI", 4)) {
-            LOG("[ipc] bad SFCI magic on %s (domain=%d):", sess->svc->name, sess->domain != NULL);
+            LOG("[ipc] bad SFCI magic on %s (domain=%d):", sess->svc->name, domain != NULL);
             for (int i = 0; i < 24; i++) LOG(" %08x", msg[i]);
             LOG("\n");
         }
@@ -169,24 +221,33 @@ int ipc_handle_request(Cpu *c, uint32_t handle) {
         req.data = payload + 16;
         req.data_size = raw_words * 4 > 32 ? raw_words * 4 - 32 : 0;
         Service *target = sess->svc;
-        if (sess->domain) {
-            target = req.domain_obj < 256 ? sess->domain->objs[req.domain_obj] : NULL;
+        if (domain) {
+            pthread_mutex_lock(&dom_lock);
+            target = req.domain_obj < 256 ? domain->objs[req.domain_obj] : NULL;
+            if (target) target->refs++;
+            pthread_mutex_unlock(&dom_lock);
             if (!target) { LOG("[ipc] domain object %u missing\n", req.domain_obj); return 0xE401; }
         }
         target->handler(target, &req, &resp);
+        if (domain) service_release(target);
     } else if (req.type == 5 || req.type == 7) {  // control
         req.cmd = *(uint32_t *)(payload + 8);
         LOG("[ipc] control %u on %s (handle %x)\n", req.cmd, sess->svc->name, handle);
         switch (req.cmd) {
         case 0:  // ConvertCurrentObjectToDomain
-            sess->domain = calloc(1, sizeof(Domain));
-            sess->domain->objs[1] = sess->svc;
+            pthread_mutex_lock(&dom_lock);
+            if (!sess->domain) {
+                sess->domain = calloc(1, sizeof(Domain));
+                sess->domain->sessions = 1;
+                sess->domain->objs[1] = sess->svc;
+                sess->svc->refs++;
+            }
+            pthread_mutex_unlock(&dom_lock);
             resp_size(&resp, 4);
             *(uint32_t *)resp.data = 1;
             break;
         case 2: case 4: {  // CloneCurrentObject(Ex)
-            uint32_t h = session_new(sess->svc);
-            ((KSession *)handle_get(h))->domain = sess->domain;
+            uint32_t h = session_new(sess->svc, domain);
             resp.move_handles[resp.nmove++] = h;
             break;
         }
@@ -207,13 +268,20 @@ write_response:;
     int ndomain_out = 0;
     for (int i = 0; i < resp.nobjects; i++) {
         if (dom) {
+            pthread_mutex_lock(&dom_lock);
             int id = 1;
-            while (id < 256 && sess->domain->objs[id]) id++;
-            sess->domain->objs[id] = resp.objects[i];
-            resp.objects[i]->refs++;
-            domain_out[ndomain_out++] = id;
+            while (id < 256 && domain->objs[id]) id++;
+            if (id < 256) {
+                domain->objs[id] = resp.objects[i];
+                resp.objects[i]->refs++;
+                domain_out[ndomain_out++] = id;
+            } else {
+                resp.result = 0xE401;  // domain object table is full; never overwrite a live object
+            }
+            pthread_mutex_unlock(&dom_lock);
+            if (id == 256) service_discard(resp.objects[i]);
         } else {
-            resp.move_handles[resp.nmove++] = session_new(resp.objects[i]);
+            resp.move_handles[resp.nmove++] = session_new(resp.objects[i], NULL);
         }
     }
     memset(msg, 0, 0x100);

@@ -45,6 +45,7 @@ struct Service {
 
 typedef struct {
     Service *objs[256];
+    unsigned sessions;
 } Domain;
 
 typedef struct {

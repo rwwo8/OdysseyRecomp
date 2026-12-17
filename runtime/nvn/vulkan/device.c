@@ -19,6 +19,29 @@
 #include "../renderer.h"
 
 VkG g_vk;
+// The pipeline cache file's size, 0 to start without it. 64-bit: ftell is 32-bit on Windows, and a cache past 2 GB
+// (a test folder's, through many shader versions: the driver keeps every pipeline ever compiled) read as a bad size
+// and crashed the start in fread. Past PCACHE_MAX it is mostly pipelines of old shader versions, and all of it would
+// sit in memory twice at the start (ours, then the driver's): started again, empty.
+#define PCACHE_MAX (1536ull << 20)
+static size_t pcache_file_size(FILE *fp) {
+#ifdef _WIN32
+    _fseeki64(fp, 0, SEEK_END);
+    long long n = _ftelli64(fp);
+    _fseeki64(fp, 0, SEEK_SET);
+#else
+    fseeko(fp, 0, SEEK_END);
+    long long n = (long long)ftello(fp);
+    fseeko(fp, 0, SEEK_SET);
+#endif
+    if (n <= 0) return 0;
+    if ((unsigned long long)n > PCACHE_MAX) {
+        LOG("[vk] the pipeline cache file is %llu MB: started again\n", (unsigned long long)n >> 20);
+        return 0;
+    }
+    return (size_t)n;
+}
+
 static SDL_Window *window;
 static atomic_bool ui_ready;
 static VkDebugUtilsMessengerEXT messenger;
@@ -357,10 +380,11 @@ static void create_device(void) {
     if (g_vk.dyn_vi) { vids.pNext = f.pNext; f.pNext = &vids; }
     g_vk.cache_control = have13.pipelineCreationCacheControl;
     VkPhysicalDeviceFeatures *b = &f.features, *h = &have.features;
+    g_vk.storage_write = b->shaderStorageImageWriteWithoutFormat = h->shaderStorageImageWriteWithoutFormat;
     b->independentBlend = h->independentBlend;
     b->dualSrcBlend = h->dualSrcBlend;
     b->fillModeNonSolid = h->fillModeNonSolid;
-    b->samplerAnisotropy = h->samplerAnisotropy;
+    g_vk.sampler_aniso = b->samplerAnisotropy = h->samplerAnisotropy;
     b->textureCompressionBC = h->textureCompressionBC;
     b->shaderInt64 = h->shaderInt64;
     b->depthBiasClamp = h->depthBiasClamp;
@@ -375,13 +399,20 @@ static void create_device(void) {
     b->robustBufferAccess = h->robustBufferAccess;  // guest shaders index cbufs freely: keep OOB reads harmless
     b->shaderClipDistance = h->shaderClipDistance;
     if (!h->shaderInt64) LOG("[vk] warning: no shaderInt64 (64-bit address math in shaders)\n");
-    float prio = 1.0f;
+    float prio[2] = {1.0f, 1.0f};
+    uint32_t nfam = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nfam, NULL);
+    VkQueueFamilyProperties fam[32];
+    if (nfam > 32) nfam = 32;
+    vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nfam, fam);
+    uint32_t nq = g_vk.qfam < nfam && fam[g_vk.qfam].queueCount >= 2 ? 2 : 1;  // (the second: the presenter's)
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.qfam,
-                                  .queueCount = 1, .pQueuePriorities = &prio};
+                                  .queueCount = nq, .pQueuePriorities = prio};
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f, .queueCreateInfoCount = 1,
                              .pQueueCreateInfos = &qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
     VK_CHECK(vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev));
     vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 0, &g_vk.queue);
+    if (nq == 2) vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 1, &g_vk.present_queue);
 
     VmaAllocatorCreateInfo ai = {.physicalDevice = g_vk.phys, .device = g_vk.dev, .instance = g_vk.inst,
                                  .vulkanApiVersion = VK_API_VERSION_1_3};
@@ -403,11 +434,9 @@ static void create_device(void) {
     void *data = NULL;
     FILE *fp = g_vk.headless ? NULL : fopen("cache/vk_pipelines.bin", "rb");
     if (fp) {
-        fseek(fp, 0, SEEK_END);
-        sz = (size_t)ftell(fp);
-        fseek(fp, 0, SEEK_SET);
-        data = malloc(sz);
-        if (fread(data, 1, sz, fp) != sz) sz = 0;
+        sz = pcache_file_size(fp);
+        data = sz ? malloc(sz) : NULL;
+        if (!data || fread(data, 1, sz, fp) != sz) sz = 0;
         fclose(fp);
     }
     VkPipelineCacheCreateInfo pc = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = sz,
@@ -427,9 +456,7 @@ static void create_device(void) {
 void vk_pcache_load_headless(void) {
     FILE *fp = fopen("cache/vk_pipelines.bin", "rb");
     if (!fp) return;
-    fseek(fp, 0, SEEK_END);
-    size_t sz = (size_t)ftell(fp);
-    fseek(fp, 0, SEEK_SET);
+    size_t sz = pcache_file_size(fp);
     void *data = sz ? malloc(sz) : NULL;
     bool ok = data && fread(data, 1, sz, fp) == sz;
     fclose(fp);
@@ -622,7 +649,9 @@ static void create_swapchain(void) {
 }
 
 void vk_queue_lock(void), vk_queue_unlock(void);
+static void present_idle(void);
 static void recreate_swapchain(void) {
+    present_idle();  // (the presenter thread done with the old swapchain)
     vk_queue_lock();  // (vkDeviceWaitIdle: no submission on the queue meanwhile - exec.c, the presenter)
     vkDeviceWaitIdle(g_vk.dev);
     vk_queue_unlock();
@@ -678,6 +707,72 @@ void vk_vsync_changed(void) { g_need_recreate = true; }  // (the VSync setting: 
 // window's (its post passes suspend and resume that rendering: vk_frame_suspend / vk_frame_resume)
 static struct { bool on; VkImageView view; VkExtent2D ext; } comp;
 
+// ---- the presenter thread
+// vkQueuePresentKHR can hold the calling thread until the GPU has finished the frame (NVIDIA, Windows: 1.3 ms a frame
+// on fast cores, 14 ms on four slow ones, where the GPU had dropped to a low-power state - memory at 810 MHz - because
+// the work came in turns). On the render thread that wait came before the next frame's lists, and the game waited
+// for the render thread: the CPU and the GPU took turns (4 slow cores: 40-44 fps in the Sand Kingdom). Here a thread
+// of its own presents - on a second queue of the family when there is one, else on the queue under its lock - while
+// the render thread goes on with the next frame. Swapchain rules: a present is issued before the next acquire
+// (present_idle in vk_frame_begin, present_fast, swapchain changes, device-wide waits). ODYSSEY_PRESENT_THREAD=0: off.
+static pthread_mutex_t pt_mx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pt_cv = PTHREAD_COND_INITIALIZER;
+static struct { bool pending; uint32_t img; VkSemaphore sem; } pt_job;
+static bool present_thread_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("ODYSSEY_PRESENT_THREAD"); on = !e || atoi(e) != 0; }
+    return on;
+}
+static VkResult present_issue(uint32_t img, VkSemaphore sem) {
+    VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &sem,
+                           .swapchainCount = 1, .pSwapchains = &g_vk.swapchain, .pImageIndices = &img};
+    VkResult r;
+    if (g_vk.present_queue && present_thread_on()) r = vkQueuePresentKHR(g_vk.present_queue, &pi);  // (its own queue)
+    else {
+        vk_queue_lock();
+        r = vkQueuePresentKHR(g_vk.queue, &pi);
+        vk_queue_unlock();
+    }
+    return r;
+}
+static void *presenter_main(void *arg) {
+    (void)arg;
+    extern __thread const char *g_lock_role;
+    g_lock_role = "window presenter";
+    pthread_mutex_lock(&pt_mx);
+    for (;;) {
+        while (!pt_job.pending) pthread_cond_wait(&pt_cv, &pt_mx);
+        uint32_t img = pt_job.img;
+        VkSemaphore sem = pt_job.sem;
+        pthread_mutex_unlock(&pt_mx);
+        VkResult r = present_issue(img, sem);
+        pthread_mutex_lock(&pt_mx);
+        if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) g_need_recreate = true;  // (the next frame begin)
+        pt_job.pending = false;
+        pthread_cond_broadcast(&pt_cv);
+    }
+    return NULL;
+}
+static void present_idle(void) {  // until the posted present is issued
+    pthread_mutex_lock(&pt_mx);
+    while (pt_job.pending) pthread_cond_wait(&pt_cv, &pt_mx);
+    pthread_mutex_unlock(&pt_mx);
+}
+void vk_present_idle(void) { present_idle(); }
+static void presenter_start(void) {
+    pthread_t t;
+    if (pthread_create(&t, NULL, presenter_main, NULL) == 0) pthread_detach(t);
+    LOG("[vk] presenter thread (%s)\n", g_vk.present_queue ? "a queue of its own" : "the queue, under its lock");
+}
+static void present_post(uint32_t img, VkSemaphore sem) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, presenter_start);
+    pthread_mutex_lock(&pt_mx);
+    while (pt_job.pending) pthread_cond_wait(&pt_cv, &pt_mx);
+    pt_job.img = img, pt_job.sem = sem, pt_job.pending = true;
+    pthread_cond_broadcast(&pt_cv);
+    pthread_mutex_unlock(&pt_mx);
+}
 // Acquire the next window image and begin rendering into it (cleared to `clear`). Returns false when there is
 // nothing to draw into (minimised window).
 bool vk_frame_begin(const float clear[4]) {
@@ -697,6 +792,8 @@ bool vk_frame_begin(const float clear[4]) {
     slot = (slot + 1) % FRAMES;
     if (!acquire_sem[slot]) acquire_sem[slot] = binary_semaphore();
     vk_wait_seq(slot_seq[slot]);
+    present_idle();  // (the presenter thread: the previous image presented first)
+    if (g_need_recreate) { g_need_recreate = false; recreate_swapchain(); }  // (what it found)
     VkResult r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, UINT64_MAX, acquire_sem[slot], VK_NULL_HANDLE, &cur_frame.image);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
         recreate_swapchain();
@@ -774,12 +871,25 @@ void vk_frame_end(const char *shot_path) {
     uint32_t img = cur_frame.image;
     if (!done_sem[img]) done_sem[img] = binary_semaphore();
     uint64_t seq = vk_pending_seq();
+    uint64_t e0 = plat_now_ns();
     vk_submit_extra(cur_frame.acquired, done_sem[img], VK_NULL_HANDLE);
-    VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &done_sem[img],
-                           .swapchainCount = 1, .pSwapchains = &g_vk.swapchain, .pImageIndices = &img};
-    vk_queue_lock();
-    VkResult r = vkQueuePresentKHR(g_vk.queue, &pi);
-    vk_queue_unlock();
+    uint64_t e1 = plat_now_ns(), e2 = e1;
+    VkResult r = VK_SUCCESS;
+    if (present_thread_on()) present_post(img, done_sem[img]);  // (the presenter thread)
+    else r = present_issue(img, done_sem[img]);
+    uint64_t e3 = plat_now_ns();
+    {   // (ODYSSEY_LOG_PRESENT_TIME) the frame end's parts
+        static int on = -1;
+        static uint64_t sum[3], n;
+        if (on < 0) on = getenv("ODYSSEY_LOG_PRESENT_TIME") != NULL;
+        if (on) {
+            sum[0] += e1 - e0, sum[1] += e2 - e1, sum[2] += e3 - e2;
+            if (++n == 600) {
+                LOG("[present-time] frame end: submit %.2f, -- %.2f, present (or its hand-over) %.2f ms\n", sum[0] / 6e8, sum[1] / 6e8, sum[2] / 6e8);
+                memset(sum, 0, sizeof sum), n = 0;
+            }
+        }
+    }
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) recreate_swapchain();
     cur_frame.ok = false;
     if (shot_path) {
@@ -807,7 +917,7 @@ void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h) 
 
 // ================================================================== game presentation (metal.m backend_present)
 // Draws the game's image into the window with the widescreen crop, then the overlay menu.
-extern void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, float vw, float vh, const float pv[8]);
+extern void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, float vw, float vh, const float pv[8], bool composed);
 void renderer_submit(void);
 void renderer_set_scale(float sx, float sy);
 uint64_t renderer_present_count(void);
@@ -943,7 +1053,7 @@ static bool compose(TexBackend *w, TexBackend *src, const float v[4], const floa
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &sc);
     comp.on = true, comp.view = view, comp.ext = ext;
-    vk_present_draw(cb, src, v[0], v[1], v[2], v[3], pv);
+    vk_present_draw(cb, src, v[0], v[1], v[2], v[3], pv, false);
     comp.on = false;
     cb = vk_cmd();
     vkCmdEndRendering(cb);
@@ -957,7 +1067,7 @@ static bool present_full(TexBackend *w) {
     vk_end_pass();
     if (!vk_frame_begin(black)) return false;
     VkCommandBuffer cb = vk_cmd();
-    vk_present_draw(cb, w, 0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, pv);
+    vk_present_draw(cb, w, 0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, pv, true);
     vk_queue_lock();  // (ImGui's first frame uploads its fonts through the queue)
     menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
     vk_queue_unlock();
@@ -974,6 +1084,7 @@ static VkFence fast_fence[FAST_N];
 static VkSemaphore fast_acq[FAST_N];
 static int fast_i;
 static bool present_fast(TexBackend *w) {
+    present_idle();  // (the presenter thread's present issued: the swapchain is ours)
     if (!menu_overlay_lockfree() || g_need_recreate || !g_vk.swapchain) return false;
     int ww, wh;
     SDL_GetWindowSizeInPixels(window, &ww, &wh);
@@ -1088,7 +1199,7 @@ static bool present_fast(TexBackend *w) {
         else snprintf(path, sizeof path, "build/window.png");
         vk_save_png(path, px, e.width, e.height);
         vmaDestroyBuffer(g_vk.vma, sbuf, smem);
-        if (++ws_i == ws_n && getenv("ODYSSEY_EXIT_AFTER_SHOT")) { fflush(stderr); _exit(0); }
+        if (++ws_i == ws_n && getenv("ODYSSEY_EXIT_AFTER_SHOT")) { fflush(stderr); plat_terminate(); }
     }
     return true;
 }
@@ -1590,7 +1701,7 @@ static void backend_present_locked(NvnTexture *t, bool handed) {
     if (have) {
         VkCommandBuffer cb = vk_cmd();
         vk_checkpoint(cb, "present draw %p %ux%u -> window %.0fx%.0f", (void *)b->image, b->width, b->height, v[2], v[3]);
-        vk_present_draw(cb, b, v[0], v[1], v[2], v[3], pv);
+        vk_present_draw(cb, b, v[0], v[1], v[2], v[3], pv, false);
         vk_checkpoint(cb, "menu overlay");
         vk_queue_lock();  // (ImGui's first frame uploads its fonts through the queue)
         menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
@@ -1602,7 +1713,7 @@ static void backend_present_locked(NvnTexture *t, bool handed) {
         g_present_order = 2 * (total_frames + 1);  // (the present lock: vk_frame_begin's, until vk_frame_end)
         vk_frame_end(shot ? "build/window.png" : NULL);
         if (getenv("ODYSSEY_LOG_PRESENTS")) LOG("[present] %.3f game image (direct)\n", plat_now_ns() / 1e6);
-        if (shot && getenv("ODYSSEY_EXIT_AFTER_SHOT")) { fflush(stderr); _exit(0); }
+        if (shot && getenv("ODYSSEY_EXIT_AFTER_SHOT")) { fflush(stderr); plat_terminate(); }
     } else if (!handed) {
         pt1 = pt2 = SDL_GetTicksNS();
         renderer_submit();
@@ -1611,6 +1722,19 @@ static void backend_present_locked(NvnTexture *t, bool handed) {
     if (pt3 - t0 > 50000000ull && getenv("ODYSSEY_VK_PROF"))
         LOG("[present] %.0f ms: before %.1f, frame begin (GPU wait, acquire) %.1f, draw %.1f, end / submit %.1f%s\n", (pt3 - t0) / 1e6,
             (pt0 - t0) / 1e6, (pt1 - pt0) / 1e6, (pt2 - pt1) / 1e6, (pt3 - pt2) / 1e6, have ? "" : " (no window image: submit only)");
+    {   // ODYSSEY_LOG_PRESENT_TIME=1: the parts of the present, averaged over 600 frames
+        static int on = -1;
+        static uint64_t sum[4], n;
+        if (on < 0) on = getenv("ODYSSEY_LOG_PRESENT_TIME") != NULL;
+        if (on) {
+            sum[0] += pt0 - t0, sum[1] += pt1 - pt0, sum[2] += pt2 - pt1, sum[3] += pt3 - pt2;
+            if (++n == 600) {
+                LOG("[present-time] before %.2f, frame begin %.2f, draw %.2f, end / present %.2f ms\n", sum[0] / 6e8, sum[1] / 6e8,
+                    sum[2] / 6e8, sum[3] / 6e8);
+                memset(sum, 0, sizeof sum), n = 0;
+            }
+        }
+    }
     extern void vk_prof_frame(uint64_t frame, uint64_t present_ns);
     vk_prof_frame(total_frames, SDL_GetTicksNS() - t0);
     frames++;
@@ -1712,7 +1836,7 @@ static void backend_present_locked(NvnTexture *t, bool handed) {
         renderer_save_texture_tex(game_img ? game_img : b, path);
         vk_render_unlock();
         // a series (SCREENSHOT_FROM) runs on until ODYSSEY_WINDOW_SHOT exits
-        if (getenv("ODYSSEY_EXIT_AFTER_SHOT") && !shot_from) { fflush(stderr); _exit(0); }
+        if (getenv("ODYSSEY_EXIT_AFTER_SHOT") && !shot_from) { fflush(stderr); plat_terminate(); }
     }
     double now = SDL_GetTicks() / 1000.0;
     static double fps_iv = -1, prev_present, max_gap;
@@ -1746,6 +1870,7 @@ static void quick_exit_handler(void) {
     if (trace < 0) trace = getenv("ODYSSEY_VK_TRACE") != NULL;
     if (trace) LOG("[vk] exit: waiting for the GPU\n");
     if (g_vk.dev) {
+        present_idle();
         vk_queue_lock();
         vkDeviceWaitIdle(g_vk.dev);
         vk_queue_unlock();
@@ -2006,6 +2131,7 @@ void backend_init(void) {
 // ---- in-place reboot (runtime/main.c teardown; main thread, guest threads stopped)
 void backend_reset(void) {
     if (!g_vk.dev) return;
+    present_idle();
     vkDeviceWaitIdle(g_vk.dev);
     extern void vk_textures_reset(void);
     extern void vk_exec_reset(void);

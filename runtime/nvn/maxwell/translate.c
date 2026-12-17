@@ -66,10 +66,13 @@ typedef struct {
     uint32_t in_attr_mask, out_attr_mask;
     uint32_t vs_in_comp[32];
     bool uses_branches, uses_cc, uses_local, uses_shared, uses_vid, uses_iid, uses_frag_coord, uses_front_facing, uses_lane;
+    uint8_t image_mask;  // bound compute images, Vulkan bindings 96..103
+    bool uses_barrier;
+    bool uses_ballot;  // (VOTE: GL_KHR_shader_subgroup_ballot, only in the shaders that use it - the others' text unchanged)
     bool uses_rscale;  // resolution-scale table (fragment/compute only)
     uint32_t flat_mask;           // fragment inputs using constant (flat) interpolation
     uint32_t noperspective_mask;  // fragment inputs using pass (linear) interpolation
-    uint32_t omap_target, omap_depth;
+    uint32_t omap_target, omap_depth, depth_reg;
     int tex_slot[8192];           // texture index -> Metal slot + 1
     bool tex_weak[64];            // slot type only guessed (from a size query): the next sample decides
     bool fail;
@@ -85,6 +88,8 @@ typedef struct {
     const uint8_t *label;    // per instruction: a branch target (block start), during the translation loop
     bool ordered;            // GLSL, many blocks: `if (pc == n)` blocks in code order instead of the switch (see there)
     uint32_t nblocks;        // (ordered) the number of blocks
+    const uint32_t *sflow;   // GLSL: per instruction, SYNC / BRK / CONT's target known at translation (see static_flow)
+    bool loops;              // GLSL: ordered blocks inside real loops, one per jump-back target (see find_loops)
 } Ctx;
 
 static uint64_t bits(uint64_t w, int lo, int n) { return (w >> lo) & ((n == 64) ? ~0ull : ((1ull << n) - 1)); }
@@ -115,6 +120,140 @@ static uint32_t norm_target(int64_t t) {
 static uint32_t blk(Ctx *c, uint32_t pc) {
     if (!c->blk) return pc;
     return pc / 8 < c->nblk && c->blk[pc / 8] != 0xFFFF ? c->blk[pc / 8] : 0xFFFFFFFFu;
+}
+
+// GLSL: SYNC / BRK / CONT's targets found at translation. NVIDIA's compiler emits structured flow: every instruction is
+// reached with the same SSY / PBK / PCNT stacks whatever the path, so the entry a SYNC pops (BRK pops, CONT reads) is
+// known where it is used, and the stacks need not exist when the program runs. As arrays indexed at run time
+// (`ssy[--ssy_n & 15u]`) they went to the GPU's slow local memory: the noise texture a scene draws at its start (64
+// slices of 32x32, a cellular noise in nested loops) took 213 ms of GPU time there, on the first frames of the opening
+// cutscene. Walks every path with the stacks as the emitted code keeps them (SSY / PBK / PCNT push, SYNC / BRK pop,
+// CONT reads); NULL (the stacks stay) if an instruction is reached with two different stacks, a stack over- or
+// underflows, or the program has other flow (calls, returns, computed jumps). Per instruction: the target (byte
+// offset), 0xFFFFFFFF where none or never reached. ODYSSEY_STATIC_FLOW=0: never.
+typedef struct { uint8_t n[3], seen; uint32_t v[3][16]; } FlowState;
+// Loops (GLSL, with the stacks resolved): every jump back (BRA, or SYNC / BRK / CONT whose target static_flow knows)
+// makes its target a loop header, the loop running to the last jump back to it. The blocks keep their ordered
+// `if (pc == n)` form, and each loop is a real `for (;;)` around its blocks: a jump back sets pc to the header, leaves
+// its block, and the loop's end continues it; any other pc there leaves the loop. Before: every jump went back through
+// one switch in a loop, so the GPU compiler saw no loops at all (the noise texture's 7x7x7 cell search in one
+// dispatcher). Loops that overlap without nesting: NULL (the switch as before).
+typedef struct { uint32_t h, e; } LoopRegion;  // header instruction, first instruction after the loop
+static LoopRegion *find_loops(const uint64_t *code, size_t end, const uint32_t *sflow, int *count) {
+    LoopRegion *rg = NULL;
+    int n = 0, cap = 0;
+    for (size_t i = 0; i < end; i++) {
+        if (i % 4 == 0) continue;
+        uint64_t w = code[i];
+        uint64_t top12 = w & 0xfff0000000000000ull;
+        int64_t t = -1;
+        if ((w & 0xfff0000000000020ull) == 0xe240000000000000ull) t = norm_target((int64_t)i * 8 + 8 + sbits(w, 20, 24)) / 8;
+        else if ((w & 0xfff8000000000000ull) == 0xf0f8000000000000ull || top12 == 0xe340000000000000ull || top12 == 0xe350000000000000ull)
+            t = sflow[i] == 0xFFFFFFFFu ? -1 : sflow[i] / 8;
+        if (t < 0 || (size_t)t > i) continue;
+        size_t e = i + 1;
+        while (e < end && e % 4 == 0) e++;
+        int k = 0;
+        while (k < n && rg[k].h != (uint32_t)t) k++;
+        if (k == n) {
+            if (n == cap) { cap = cap ? cap * 2 : 8; rg = realloc(rg, cap * sizeof *rg); }
+            rg[n++] = (LoopRegion){(uint32_t)t, (uint32_t)e};
+        } else if (rg[k].e < e) rg[k].e = (uint32_t)e;
+    }
+    for (int a = 0; a < n; a++)
+        for (int b = 0; b < n; b++) {
+            if (a == b) continue;
+            LoopRegion x = rg[a], y = rg[b];
+            if (x.h < y.h && y.h < x.e && y.e > x.e) { free(rg); *count = -1; return NULL; }  // (overlap, not nested)
+        }
+    *count = n;
+    return rg;
+}
+
+static int flow_why_pc = -1;
+static const char *flow_why = "";
+#define FLOW_FAIL(why, at) do { flow_why = (why); flow_why_pc = (int)(at); ok = false; } while (0)
+static uint32_t *static_flow(const uint64_t *code, size_t end) {
+    static int on = -1;
+    if (on < 0) on = !getenv("ODYSSEY_STATIC_FLOW") || atoi(getenv("ODYSSEY_STATIC_FLOW")) != 0;
+    if (!on) return NULL;
+    FlowState *st = calloc(end + 4, sizeof *st);
+    uint32_t *work = malloc((end + 4) * 2 * sizeof *work), *tgt = malloc((end + 4) * sizeof *tgt);
+    size_t nw = 0;
+    bool ok = st && work && tgt;
+    for (size_t i = 0; ok && i < end + 4; i++) tgt[i] = 0xFFFFFFFFu;
+    // a successor with its stacks: the first time it is seen, else they must be the same
+#define FLOW_TO(idx, s)                                                                    \
+    do {                                                                                   \
+        size_t j_ = (idx);                                                                 \
+        if (j_ % 4 == 0) j_++;                                                             \
+        if (j_ >= end) { FLOW_FAIL("past the end", j_ * 8); break; }                       \
+        if (!st[j_].seen) { st[j_] = (s); st[j_].seen = 1; work[nw++] = (uint32_t)j_; }   \
+        else if (memcmp(st[j_].n, (s).n, 3) ||                                             \
+                 memcmp(st[j_].v, (s).v, sizeof (s).v)) {                                  \
+            FLOW_FAIL("two stacks", j_ * 8);                                               \
+            if (getenv("ODYSSEY_LOG_FLOW"))                                                \
+                fprintf(stderr, "[flow]   from pc %x: ssy %d/%d (top %x/%x) pbk %d/%d pcnt %d/%d\n", (unsigned)(i * 8),   \
+                        st[j_].n[0], (s).n[0], st[j_].n[0] ? st[j_].v[0][st[j_].n[0] - 1] : 0,                          \
+                        (s).n[0] ? (s).v[0][(s).n[0] - 1] : 0, st[j_].n[1], (s).n[1], st[j_].n[2], (s).n[2]);           \
+        }                                                                                  \
+    } while (0)
+    if (ok) {
+        FlowState s0 = {0};
+        size_t i = 0;
+        (void)i;
+        FLOW_TO(1, s0);
+    }
+    while (ok && nw) {
+        size_t i = work[--nw];
+        FlowState s = st[i];
+        uint64_t w = code[i];
+        uint32_t pc = (uint32_t)(i * 8);
+        uint64_t top12 = w & 0xfff0000000000000ull;
+        int pr = (int)bits(w, 16, 3);
+        bool prn = bits(w, 19, 1);
+        bool always = pr == PT && !prn, never = pr == PT && prn;
+        uint32_t target = norm_target((int64_t)pc + 8 + sbits(w, 20, 24));
+        int k = top12 == 0xe290000000000000ull ? 0 : top12 == 0xe2a0000000000000ull ? 1 : top12 == 0xe2b0000000000000ull ? 2 : -1;
+        if (k >= 0) {  // SSY / PBK / PCNT (no predicate)
+            if ((w & 0x20) || s.n[k] >= 16) { FLOW_FAIL("push", pc); break; }
+            s.v[k][s.n[k]++] = target;
+            FLOW_TO(i + 1, s);
+            continue;
+        }
+        bool sync = (w & 0xfff8000000000000ull) == 0xf0f8000000000000ull, brk = top12 == 0xe340000000000000ull,
+             cont = top12 == 0xe350000000000000ull;
+        if ((sync || brk || cont) && !never) {
+            int sk = sync ? 0 : brk ? 1 : 2;
+            if (!s.n[sk]) { FLOW_FAIL("empty stack", pc); break; }
+            FlowState t = s;
+            uint32_t to = cont ? s.v[2][s.n[2] - 1] : t.v[sk][--t.n[sk]];
+            if (!cont) t.v[sk][t.n[sk]] = 0;  // (popped: states compare whole)
+            if (tgt[i] != 0xFFFFFFFFu && tgt[i] != to) { FLOW_FAIL("two targets", pc); break; }
+            tgt[i] = to;
+            FLOW_TO(to / 8, t);
+            if (!always) FLOW_TO(i + 1, s);
+            continue;
+        }
+        if (top12 == 0xe240000000000000ull && !never) {  // BRA
+            if (w & 0x20) { FLOW_FAIL("absolute bra", pc); break; }  // (absolute: not emitted as a jump here)
+            FLOW_TO(target / 8, s);
+            if (!always) FLOW_TO(i + 1, s);
+            continue;
+        }
+        if (top12 == 0xe300000000000000ull && always) continue;  // EXIT
+        if (top12 >= 0xe200000000000000ull && top12 <= 0xe3f0000000000000ull && top12 != 0xe300000000000000ull &&
+            top12 != 0xe330000000000000ull && !never) { FLOW_FAIL("other flow", pc); break; }  // calls, returns, ...
+        if (i + 1 < end) FLOW_TO(i + 1, s);
+    }
+#undef FLOW_TO
+    free(st);
+    free(work);
+    if (!ok) {
+        free(tgt);
+        return NULL;
+    }
+    return tgt;
 }
 
 // ------------------------------------------------------------------ operands
@@ -1040,6 +1179,14 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         uint32_t target = norm_target((int64_t)pc + 8 + sbits(w, 20, 24));
         c->uses_branches = true;
         sp(&c->body, "    pc = %uu; %s\n", blk(c, target), jump_end);
+    } else if (c->sflow && (OPM(0xe290000000000000ull, 0xfff0000000000020ull) || OPM(0xe2a0000000000000ull, 0xfff0000000000020ull) ||
+                            OPM(0xe2b0000000000000ull, 0xfff0000000000020ull))) {
+        c->uses_branches = true;  // SSY / PBK / PCNT: their entries are known where they are used (static_flow)
+    } else if (c->sflow && (OPM(0xf0f8000000000000ull, 0xfff8000000000000ull) || OPM(0xe340000000000000ull, 0xfff0000000000000ull) ||
+                            OPM(0xe350000000000000ull, 0xfff0000000000000ull))) {  // SYNC / BRK / CONT
+        uint32_t t = c->sflow[pc / 8];
+        if (t == 0xFFFFFFFFu) sp(&c->body, "    exit_now = true; %s\n", c->ordered ? "pc = 0xFFFFFFFFu; break;" : "break;");  // (never reached)
+        else sp(&c->body, "    pc = %uu; %s\n", blk(c, t), jump_end);
     } else if (OPM(0xe290000000000000ull, 0xfff0000000000020ull)) {  // SSY
         // (GLSL: stack indices masked to the array, an over/underflow must not index outside it)
         c->uses_branches = true;
@@ -1554,7 +1701,9 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         case 0x25: set_reg(c, d, "ctaid.x"); break;
         case 0x26: set_reg(c, d, "ctaid.y"); break;
         case 0x27: set_reg(c, d, "ctaid.z"); break;
-        case 0x00: set_reg(c, d, "0u"); break;
+        case 0x00:  // SR_LANEID: the lane in its 32-lane warp (compute only: the ballots of VOTE; else as before)
+            set_reg(c, d, c->glsl && c->stage == STAGE_COMPUTE ? "(gl_SubgroupInvocationID & 31u)" : "0u");
+            break;
         default: sprintf(t, "0u /* sr %#x */", sr); set_reg(c, d, t);
         }
     } else if (OPM(0x5c30000000000000ull, 0xfff8000000000000ull) || OPM(0x4c30000000000000ull, 0xfff8000000000000ull) ||
@@ -1853,11 +2002,42 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         if (p != PT) { c->pred_used[p] = 1; sp(&c->body, "      p%d = cmp %s pp;\n", p, bool_op(bo)); }
         if (q != PT) { c->pred_used[q] = 1; sp(&c->body, "      p%d = !cmp %s pp;\n", q, bool_op(bo)); }
         sp(&c->body, "    }\n");
+    } else if (OPM(0xeb20000000000000ull, 0xffe0000000000000ull)) {  // SUST.P.3D, bound RGBA
+        // Image handles follow 32 texture handles in the NVN table. The observed program
+        // uses offset 0x120, xyz in R16..18 and float data in R0..3. Reject other modes.
+        unsigned off = bits(w, 36, 13) * 4;
+        if (!c->glsl || c->stage != STAGE_COMPUTE || bits(w, 49, 4) != 4 ||
+            bits(w, 33, 3) != 5 || bits(w, 20, 6) != 15 || a > 252 || d > 251 ||
+            off < 0x120 || off >= 0x160 || (off & 7)) {
+            fail(c, "unsupported SUST %016llx", (unsigned long long)w);
+            return;
+        }
+        unsigned slot = (off - 0x120) / 8;
+        c->image_mask |= 1u << slot;
+        sp(&c->body, "    imageStore(img%u, ivec3(%s, %s, %s), uintBitsToFloat(uvec4(%s, %s, %s, %s)));\n",
+           slot, R(a), R(a + 1), R(a + 2), R(d), R(d + 1), R(d + 2), R(d + 3));
+    } else if (OPM(0x50d8000000000000ull, 0xfff8000000000000ull)) {  // VOTE
+        // Rd = the warp's ballot of Ps, Pd = ALL / ANY / EQ of it (Maxwell: 32-lane warps). Eight of Odyssey's compute
+        // shaders (7270a42400.., the game's GPU particles) were left out on it as an unknown instruction. A subgroup of
+        // 64 lanes (AMD) holds two warps: each lane takes its own warp's 32 bits.
+        if (!c->glsl) { fail(c, "vote"); return; }
+        int mode = (int)bits(w, 48, 2), pd = (int)bits(w, 45, 3);
+        if (mode == 3) { fail(c, "vote mode 3"); return; }
+        c->uses_ballot = true;
+        sp(&c->body, "    { bool v_ = %s; uint wi_ = gl_SubgroupInvocationID >> 5;\n", P((int)bits(w, 39, 3), bits(w, 42, 1)));
+        sp(&c->body, "      uint b_ = subgroupBallot(v_)[wi_], a_ = subgroupBallot(true)[wi_];\n");
+        if (d != RZ) set_reg(c, d, "b_");
+        static const char *const vote[] = {"(b_ & a_) == a_", "b_ != 0u", "(b_ == 0u || (b_ & a_) == a_)"};
+        if (pd != PT) { c->pred_used[pd] = 1; sp(&c->body, "      p%d = %s;\n", pd, vote[mode]); }
+        sp(&c->body, "    }\n");
     } else if (OPM(0x5098000000000000ull, 0xfff8000000000000ull)) {  // CSET
         fail(c, "cset");
     } else if (OPM(0xf0a8000000000000ull, 0xfff8000000000000ull)) {  // BAR
         if (!c->glsl) sp(&c->body, "    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
-        else if (c->stage == STAGE_COMPUTE) sp(&c->body, "    barrier();\n");
+        else if (c->stage == STAGE_COMPUTE) {
+            c->uses_barrier = true;
+            sp(&c->body, "    barrier();\n");
+        }
         else sp(&c->body, "    /* bar */\n");  // GLSL barrier() is compute / tessellation only
     } else {
         fail(c, "unknown instruction %016llx at %#x", (unsigned long long)w, pc);
@@ -1945,7 +2125,9 @@ static void glsl_rewrite(Ctx *c, Str *o, const char *src) {
         }
         if ((!strcmp(id, "char") || !strcmp(id, "short")) && *p == '(') { sp(o, id[0] == 'c' ? "sx8" : "sx16"); continue; }
         if (!strcmp(id, "tid") || !strcmp(id, "ctaid")) {
-            sp(o, c->stage != STAGE_COMPUTE ? "uvec3(0u)" : id[0] == 't' ? "gl_LocalInvocationID" : "gl_WorkGroupID");
+            if (c->stage != STAGE_COMPUTE) sp(o, "uvec3(0u)");
+            else if (c->key->split_count) sp(o, id[0] == 't' ? "guestTid" : "guestGroup");
+            else sp(o, id[0] == 't' ? "gl_LocalInvocationID" : "gl_WorkGroupID");
             continue;
         }
         if (id[0] == 'r' && n > 1 && n < 6) {  // registers beyond r255 (RZ) come from out-of-range encodings
@@ -2052,7 +2234,9 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     if (c->fail) { free(body.buf); free(c->body.buf); free(c); return info; }
     int set = stage == STAGE_FRAGMENT ? 1 : 0;
     Str s = {0};
-    sp(&s, "%s", glsl_prelude);
+    if (c->uses_ballot)  // (after "#version 460\n")
+        sp(&s, "#version 460\n#extension GL_KHR_shader_subgroup_ballot : require\n%s", glsl_prelude + 13);
+    else sp(&s, "%s", glsl_prelude);
     for (int i = 0; i < 18; i++) {
         if (!(info->cbuf_mask & (1u << i))) continue;
         uint32_t n = info->cbuf_size[i] / 16;
@@ -2081,6 +2265,9 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         sp(&s, "layout(std140, set = %d, binding = 19) uniform Tint { vec4 ltint[2]; };\n", set);
         info->uses_tint = true;
     }
+    for (unsigned i = 0; i < 8; i++)
+        if (c->image_mask & (1u << i))
+            sp(&s, "layout(set = 0, binding = %u) uniform writeonly image3D img%u;\n", 96 + i, i);
     for (int i = 0; i < info->ntex; i++) {
         ShaderTexture *t = &info->tex[i];
         sp(&s, "layout(set = %d, binding = %d) uniform %s t%d;\n", set, 32 + i, glsl_sampler_type(t), i);
@@ -2133,6 +2320,12 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         if (c->uses_shared) sp(&s, "shared uint smem[%d];\n", SMEM_WORDS);
     }
     sp(&s, "void main() {\n");
+    if (stage == STAGE_COMPUTE && key->split_count) {
+        char axis = "xyz"[key->split_axis];
+        sp(&s, "  uvec3 guestGroup = gl_WorkGroupID, guestTid = gl_LocalInvocationID;\n");
+        sp(&s, "  guestTid.%c += (gl_WorkGroupID.%c %% %uu) * gl_WorkGroupSize.%c;"
+               " guestGroup.%c /= %uu;\n", axis, axis, key->split_count, axis, axis, key->split_count);
+    }
     if (stage == STAGE_VERTEX) {
         sp(&s, "  gl_Position = vec4(0, 0, 0, 1);\n");
         for (int i = 0; i < 32; i++)
@@ -2175,15 +2368,19 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         }
     }
     if (any_branch) {
-        sp(&s, "  uint pc = %uu; uint ssy[16]; uint ssy_n = 0u; uint pbk[16]; uint pbk_n = 0u; uint pcnt[16]; uint pcnt_n = 0u;\n",
-           blk(c, 8));
+        if (c->sflow) sp(&s, "  uint pc = %uu;\n", blk(c, 8));  // (the stacks resolved: static_flow)
+        else sp(&s, "  uint pc = %uu; uint ssy[16]; uint ssy_n = 0u; uint pbk[16]; uint pbk_n = 0u; uint pcnt[16]; uint pcnt_n = 0u;\n",
+                blk(c, 8));
         sp(&s, "  bool exit_now = false;\n");
         // (blocks executed per invocation at most: a runaway loop ends here instead of timing the GPU out;
         // ODYSSEY_SHADER_GUARD=<n> for tests)
         static long guard = -1;
         if (guard < 0) { const char *e = getenv("ODYSSEY_SHADER_GUARD"); guard = e && atol(e) > 0 ? atol(e) : 100000; }
         if (hack & 1) sp(&s, "  if (false)\n");
-        if (c->ordered) {  // (AMD without the loop: 75 s instead of 31)
+        if (c->loops) {  // (the blocks and their loops closed already)
+            sp(&s, "  uint guard = 0u;\n");
+            sp(&s, "%s", body.buf ? body.buf : "");
+        } else if (c->ordered) {  // (AMD without the loop: 75 s instead of 31)
             sp(&s, "  for (uint guard = 0u; guard < %ldu; guard++) {\n", guard);
             sp(&s, "%s", body.buf ? body.buf : "");
             sp(&s, "  } while (false); }\n  if (exit_now || pc >= %uu) break;\n  }\n", c->nblocks);
@@ -2250,7 +2447,7 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
                rt, rt);
         }
         if (c->omap_depth) {
-            if (c->reg_used[r + 1]) sp(&s, "  gl_FragDepth = as_f(r%d);\n", r + 1);
+            if (c->reg_used[c->depth_reg]) sp(&s, "  gl_FragDepth = as_f(r%u);\n", c->depth_reg);
             else sp(&s, "  gl_FragDepth = gl_FragCoord.z;\n");
         }
     }
@@ -2279,6 +2476,13 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
     c->code = code;
     if (stage == STAGE_FRAGMENT) {
         c->omap_target = *(const uint32_t *)(sph + 0x48);
+        // Depth follows the guest color registers even when the pass discards color.
+        c->depth_reg = __builtin_popcount(c->omap_target) + 1;
+        if (c->glsl) for (int i = 0; i < 8; ++i) {
+            if (key->rt_kind[i] != 4) continue;
+            c->omap_target &= (1u << (4 * i)) - 1;
+            break;
+        }
         c->omap_depth = (*(const uint32_t *)(sph + 0x4C) >> 1) & 1;
         // ImapGenericVector (SPH bytes 0x18..0x37, one per input, 2 bits per component: 1 constant, 2 perspective,
         // 3 screen linear): a screen-linear input is interpolated without perspective, and IPA's pass mode returns it
@@ -2335,6 +2539,23 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
     if (annotate < 0) annotate = getenv("ODYSSEY_SAVE_MSL") != NULL;
     c->branchy = any_branch;
     uint16_t *blk_of = NULL;
+    LoopRegion *loops = NULL;
+    int nloops = 0;
+    uint32_t *sflow_pre = NULL;
+    if (c->glsl && any_branch && !brx) {
+        sflow_pre = static_flow((const uint64_t *)code, end);
+        if (!sflow_pre && getenv("ODYSSEY_LOG_FLOW"))
+            fprintf(stderr, "[flow] %llx: stacks kept (%s at pc %x)\n", (unsigned long long)(uintptr_t)(code - 0x80), flow_why, flow_why_pc);
+        static int use_loops = -1;
+        if (use_loops < 0) use_loops = !getenv("ODYSSEY_SHADER_LOOPS") || atoi(getenv("ODYSSEY_SHADER_LOOPS")) != 0;
+        if (sflow_pre && use_loops) {
+            loops = find_loops((const uint64_t *)code, end, sflow_pre, &nloops);
+            if (nloops >= 0) {
+                for (int k = 0; k < nloops; k++) if (loops[k].e < end) label[loops[k].e] = 1;  // (a loop ends at a block's start)
+                c->loops = true;
+            }
+        }
+    }
     if (c->glsl && any_branch && !brx) {  // (dense flow-control numbers, see blk())
         blk_of = malloc((end + 4) * sizeof *blk_of);
         uint16_t next = 0;
@@ -2349,20 +2570,64 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
         // of many blocks (their caches are the ones that change). ODYSSEY_ORDERED_BLOCKS=<n>: from n blocks (0: never).
         static long ordered_min = -1;
         if (ordered_min < 0) ordered_min = getenv("ODYSSEY_ORDERED_BLOCKS") ? atol(getenv("ODYSSEY_ORDERED_BLOCKS")) : 256;
-        c->ordered = ordered_min > 0 && next >= ordered_min;
+        c->ordered = (ordered_min > 0 && next >= ordered_min) || c->loops;
         c->nblocks = next;
+        c->sflow = sflow_pre;
     }
     // GLSL: a forward BRA over code that holds no label becomes an if block around that code, closed right before the
     // target's case label, instead of a round trip through the switch (state machine). Nested ones end at the same
     // label. Fewer dispatches; and NVIDIA (RTX 5070) lost the device on one such round trip: an effect vertex shader
     // of the opening cutscene (frame ~3300, "ip invalid" fault; bisected with ODYSSEY_VS_HACK), fine on AMD.
+    // (loops: a block needs its `if (pc == n)` only where some jump can pass over it - a jump forward past its start,
+    // a jump back whose loop continues past it, an EXIT before it; the others run whenever control gets there, and
+    // the GPU compiler sees their code as straight code in its loop)
+    uint8_t *need_guard = NULL;
+    static int unguard = -1;
+    if (unguard < 0) unguard = getenv("ODYSSEY_SHADER_UNGUARD") && atoi(getenv("ODYSSEY_SHADER_UNGUARD")) != 0;
+    if (c->loops && unguard) {
+        need_guard = calloc(end + 4, 1);
+        for (size_t j = 0; j < end; j++) {
+            if (j % 4 == 0) continue;
+            uint64_t w = ((const uint64_t *)code)[j];
+            uint64_t top12 = w & 0xfff0000000000000ull;
+            if (bits(w, 16, 3) == PT && bits(w, 19, 1)) continue;  // (@!PT: never)
+            int64_t t;
+            if ((w & 0xfff0000000000020ull) == 0xe240000000000000ull) t = norm_target((int64_t)j * 8 + 8 + sbits(w, 20, 24)) / 8;
+            else if ((w & 0xfff8000000000000ull) == 0xf0f8000000000000ull || top12 == 0xe340000000000000ull || top12 == 0xe350000000000000ull)
+                t = c->sflow[j] == 0xFFFFFFFFu ? -1 : c->sflow[j] / 8;
+            else if (top12 == 0xe300000000000000ull) t = -1;  // EXIT
+            else continue;
+            size_t from = j + 1, to = end;  // (blocks starting in [from, to) can be passed over)
+            if (t >= 0 && (size_t)t > j) to = (size_t)t;
+            else if (t >= 0) {
+                to = 0;
+                for (int k = 0; k < nloops; k++) if (loops[k].h == (uint32_t)t) to = loops[k].e;
+            }
+            for (size_t s2 = from; s2 < to && s2 < end; s2++) if (label[s2]) need_guard[s2] = 1;
+        }
+    }
     uint16_t *close_at = blk_of ? calloc(end + 4, sizeof *close_at) : NULL;
     c->label = label;
     for (size_t i = 0; i < end && !c->fail; i++) {
         if (i % 4 == 0) continue;
         uint32_t pc = (uint32_t)(i * 8);
         if (close_at) for (; close_at[i]; close_at[i]--) sp(&c->body, "  }\n");
-        if (any_branch && label[i] && c->ordered)
+        if (any_branch && label[i] && c->loops) {
+            if (blk(c, pc)) sp(&c->body, "  } while (false); }\n");
+            for (;;) {  // loops ending here, the inner one first (the larger header)
+                int best = -1;
+                for (int k = 0; k < nloops; k++)
+                    if (loops[k].e == i && (best < 0 || loops[k].h > loops[best].h)) best = k;
+                if (best < 0) break;
+                sp(&c->body, "  if (++guard > %uu) return;\n  if (pc == %uu) continue;\n  break; }\n",
+                   100000u, blk(c, loops[best].h * 8));
+                loops[best].e = 0xFFFFFFFFu;  // (closed)
+            }
+            for (int k = 0; k < nloops; k++)
+                if (loops[k].h == i) sp(&c->body, "  for (;;) {\n");
+            if (!need_guard || need_guard[i] || !blk(c, pc)) sp(&c->body, "  if (pc == %uu) { pc = %uu; do {\n", blk(c, pc), blk(c, pc) + 1);
+            else sp(&c->body, "  { pc = %uu; do {\n", blk(c, pc) + 1);
+        } else if (any_branch && label[i] && c->ordered)
             sp(&c->body, "%s  if (pc == %uu) { pc = %uu; do {\n", blk(c, pc) ? "  } while (false); }\n" : "", blk(c, pc),
                blk(c, pc) + 1);
         else if (any_branch && label[i]) sp(&c->body, "  case %uu:\n", blk(c, pc));
@@ -2392,11 +2657,29 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
         }
         info->num_insts++;
     }
+    if (c->loops && !c->fail) {  // (the last block, then the loops that run to the end)
+        if (close_at) for (; close_at[end]; close_at[end]--) sp(&c->body, "  }\n");
+        sp(&c->body, "  } while (false); }\n");
+        for (;;) {
+            int best = -1;
+            for (int k = 0; k < nloops; k++)
+                if (loops[k].e != 0xFFFFFFFFu && (best < 0 || loops[k].h > loops[best].h)) best = k;
+            if (best < 0) break;
+            sp(&c->body, "  if (++guard > %uu) return;\n  if (pc == %uu) continue;\n  break; }\n",
+               100000u, blk(c, loops[best].h * 8));
+            loops[best].e = 0xFFFFFFFFu;
+        }
+    }
+    free(loops);
+    free(need_guard);
     c->label = NULL;
     free(label);
     free(close_at);
-    if (c->fail) { free(c->body.buf); free(blk_of); free(c); return info; }
-    if (c->glsl) { ShaderInfo *r = glsl_finish(c, any_branch, dbg); free(blk_of); return r; }
+    uint32_t *sflow = (uint32_t *)c->sflow;
+    if (c->glsl && stage == STAGE_COMPUTE && key->split_count && (c->uses_shared || c->uses_barrier))
+        fail(c, "workgroup too large for shared memory or barrier");
+    if (c->fail) { free(c->body.buf); free(blk_of); free(sflow); free(c); return info; }
+    if (c->glsl) { ShaderInfo *r = glsl_finish(c, any_branch, dbg); free(blk_of); free(sflow); return r; }
 
     // ---------------------------------------------------------- MSL source
     Str s = {0};

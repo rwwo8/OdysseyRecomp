@@ -403,12 +403,29 @@ void glyphs_patch(uint8_t *blocks, uint32_t wb, uint32_t hb) {
     int fam = icon_family();
     uint8_t *img = malloc(SHEET_W * SHEET_H), *dirty = calloc(wb * hb, 1);
     if (!img || !dirty) { free(img); free(dirty); return; }
+    // Only the blocks of the cells redrawn are decoded (patch_image reads no others): the whole sheet took ~300 ms on a
+    // slow core each time the game loaded the font (a stall on the title, frame ~663 of a new game), with nothing to
+    // redraw at all for Nintendo's buttons.
+    uint8_t *need = dirty;  // (marks first; cleared again before patch_image)
+    for (int c = 0; c < NCELLS; c++) {
+        const Cell *k = &k_cells[c];
+        if (!strcmp(bind_pad_label(bind_prompt_host(k->slot), fam), k->orig)) continue;
+        int x0 = k->col * CELL_SX, uy0 = k->row * CELL_SY, x1 = x0 + CELL_SX, uy1 = uy0 + CELL_SY;
+        if (x1 > SHEET_W) x1 = SHEET_W;
+        if (uy1 > SHEET_H) uy1 = SHEET_H;
+        for (int uy = uy0; uy < uy1; uy++)
+            for (int x = x0; x < x1; x += 4) need[((SHEET_H - 1 - uy) / 4) * wb + x / 4] = 1;
+        need[((SHEET_H - 1 - uy0) / 4) * wb + (x1 - 1) / 4] = 1;
+        for (int uy = uy0; uy < uy1; uy++) need[((SHEET_H - 1 - uy) / 4) * wb + (x1 - 1) / 4] = 1;
+    }
     for (uint32_t by = 0; by < hb; by++)
         for (uint32_t bx = 0; bx < wb; bx++) {
+            if (!need[by * wb + bx]) continue;
             uint8_t v[16];
             bc4_decode(blocks + (by * wb + bx) * 8, v);
             for (int i = 0; i < 16; i++) img[(by * 4 + i / 4) * SHEET_W + bx * 4 + i % 4] = v[i];
         }
+    memset(dirty, 0, wb * hb);
     patch_image(img, dirty, fam);
     int changed = 0;
     for (uint32_t by = 0; by < hb; by++)

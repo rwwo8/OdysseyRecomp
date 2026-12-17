@@ -42,6 +42,8 @@ struct Dir {
 static int by_name_dir(const void *a, const void *b) { return strcmp((*(Dir *const *)a)->name, (*(Dir *const *)b)->name); }
 static int by_name_file(const void *a, const void *b) { return strcmp((*(File *const *)a)->name, (*(File *const *)b)->name); }
 
+static void free_tree(Dir *d);
+
 static Dir *scan(const char *path, const char *name, Dir *parent, int depth) {
     if (depth > 32) return NULL;
     DIR *d = opendir(path);
@@ -50,17 +52,22 @@ static Dir *scan(const char *path, const char *name, Dir *parent, int depth) {
     dir->name = strdup(name), dir->path = strdup(path), dir->parent = parent;
     int cd = 0, cf = 0;
     struct dirent *e;
-    while ((e = readdir(d))) {
+    for (;;) {
+        errno = 0;
+        if (!(e = readdir(d))) {
+            if (errno) goto fail;
+            break;
+        }
         if (e->d_name[0] == '.') continue;  // (".", "..", and hidden files such as .DS_Store aren't the game's)
         size_t n = strlen(path) + strlen(e->d_name) + 2;
         char *p = malloc(n);
         snprintf(p, n, "%s/%s", path, e->d_name);
         struct stat st;
-        if (stat(p, &st) != 0) { free(p); continue; }
+        if (stat(p, &st) != 0) { free(p); goto fail; }
         if (S_ISDIR(st.st_mode)) {
             Dir *c = scan(p, e->d_name, dir, depth + 1);
             free(p);
-            if (!c) continue;
+            if (!c) goto fail;
             if (dir->ndirs == cd) dir->dirs = realloc(dir->dirs, sizeof *dir->dirs * (cd = cd ? cd * 2 : 8));
             dir->dirs[dir->ndirs++] = c;
         } else if (S_ISREG(st.st_mode)) {
@@ -76,6 +83,10 @@ static Dir *scan(const char *path, const char *name, Dir *parent, int depth) {
     if (dir->ndirs) qsort(dir->dirs, dir->ndirs, sizeof *dir->dirs, by_name_dir);
     if (dir->nfiles) qsort(dir->files, dir->nfiles, sizeof *dir->files, by_name_file);
     return dir;
+fail:
+    closedir(d);
+    free_tree(dir);
+    return NULL;
 }
 
 static void free_tree(Dir *d) {
@@ -143,13 +154,15 @@ static bool copy_data(FILE *out, const char *path, uint64_t size, uint8_t *buf, 
         *done += got;
         if (progress) progress(*done, total);
     }
-    fclose(in);
-    return true;
+    bool ok = fgetc(in) == EOF && !ferror(in);
+    return fclose(in) == 0 && ok;
 }
 
 bool romfs_build(const char *dir, const char *out_path, void (*progress)(uint64_t, uint64_t), char *why, size_t why_size) {
     #define FAIL(...) do { if (why) snprintf(why, why_size, __VA_ARGS__); goto fail; } while (0)
     bool ok = false;
+    char tmp[4096];
+    bool created = false;
     FILE *out = NULL;
     uint8_t *dtab = NULL, *ftab = NULL, *buf = NULL;
     uint32_t *dbuckets = NULL, *fbuckets = NULL;
@@ -222,8 +235,12 @@ bool romfs_build(const char *dir, const char *out_path, void (*progress)(uint64_
     uint64_t hv[10] = {0x50, dhash_off, 4ull * nbd, dmeta_off, dsize, fhash_off, 4ull * nbf, fmeta_off, fsize, DATA_START};
     memcpy(hdr, hv, sizeof hv);
 
-    out = fopen(out_path, "wb");
+    // Also used by --build-romfs, where out_path can be a working image.
+    if ((size_t)snprintf(tmp, sizeof tmp, "%s.%llu.tmp", out_path, (unsigned long long)plat_now_ns()) >= sizeof tmp)
+        FAIL("path too long");
+    out = fopen(tmp, "wbx");
     if (!out) FAIL("can't write %s", out_path);
+    created = true;
     if (fwrite(hdr, 1, DATA_START, out) != DATA_START) FAIL("write failed (disk full?)");
     size_t bufsize = 4u << 20;
     buf = malloc(bufsize);
@@ -243,10 +260,11 @@ bool romfs_build(const char *dir, const char *out_path, void (*progress)(uint64_
         FAIL("write failed (disk full?)");
     if (fclose(out) != 0) { out = NULL; FAIL("write failed (disk full?)"); }
     out = NULL;
+    if (!plat_replace_file(tmp, out_path)) FAIL("can't replace %s", out_path);
     ok = true;
 fail:
     if (out) fclose(out);
-    if (!ok) remove(out_path);
+    if (!ok && created) remove(tmp);
     free(buf), free(dtab), free(ftab), free(dbuckets), free(fbuckets), free(l.dirs), free(l.files);
     free_tree(root);
     return ok;
@@ -256,7 +274,8 @@ fail:
 // ------------------------------------------------------------------ copying the player's folder
 static bool copy_file(const char *src, const char *dst, uint64_t size, uint64_t *done, uint64_t total,
                       void (*progress)(uint64_t, uint64_t)) {
-    remove(dst);
+    struct stat before;
+    if (stat(src, &before) || !S_ISREG(before.st_mode) || (uint64_t)before.st_size != size) return false;
 #ifdef __APPLE__
     if (clonefile(src, dst, 0) == 0) goto linked;  // (APFS: a copy-on-write clone, instant)
 #endif
@@ -266,18 +285,22 @@ static bool copy_file(const char *src, const char *dst, uint64_t size, uint64_t 
     if (link(src, dst) == 0) goto linked;  // (same volume: a hard link)
 #endif
     {
-        FILE *in = fopen(src, "rb"), *out = in ? fopen(dst, "wb") : NULL;
+        FILE *in = fopen(src, "rb"), *out = in ? fopen(dst, "wbx") : NULL;
         bool ok = in && out;
+        uint64_t copied = 0;
         static uint8_t buf[1 << 20];
         while (ok) {
             size_t n = fread(buf, 1, sizeof buf, in);
             if (!n) break;
             if (fwrite(buf, 1, n, out) != n) ok = false;
+            copied += n;
             *done += n;
             if (progress) progress(*done, total);
         }
-        if (in) fclose(in);
+        if (in && (ferror(in) || copied != size)) ok = false;
+        if (in && fclose(in) != 0) ok = false;
         if (out && fclose(out) != 0) ok = false;
+        if (!ok && out) remove(dst);
         return ok;
     }
 linked:
@@ -287,7 +310,8 @@ linked:
 }
 
 static bool copy_dir(Dir *d, const char *dst, uint64_t *done, uint64_t total, void (*progress)(uint64_t, uint64_t)) {
-    mkdir(dst, 0755);
+    // Setup stages whole trees in a new directory. Never merge with an older copy.
+    if (mkdir(dst, 0755) != 0) return false;
     for (int i = 0; i < d->nfiles; i++) {
         size_t n = strlen(dst) + strlen(d->files[i]->name) + 2;
         char *p = malloc(n);

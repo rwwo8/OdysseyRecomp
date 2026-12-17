@@ -31,6 +31,9 @@ bool rt_dev_mode(void);           // dev / portable mode (rule 2 above): e.g. a 
 // starting directory or the executable's parent; NULL = shipped builds only). Absolute path in out; false = none.
 bool rt_resource(const char *name, const char *dev_rel, char *out, size_t n);
 
+// Same destination checks for moving setup files as for removing them.
+bool rt_is_link(const char *path); // symlink or Windows junction
+bool rt_game_file_ok(const char *game_dir, const char *name);
 // The only way the app deletes game files. Removes the named entry of game_dir (an extracted/ folder) only if
 // game_dir is <data root>/extracted itself (symlinks resolved; a symlinked extracted/ is refused) and the entry is
 // one the setup creates (exefs, romfs, romfs.bin, leftover folders) and not a link. The folder the user picked
